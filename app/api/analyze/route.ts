@@ -9,50 +9,68 @@ export const runtime = "nodejs";
 
 const MAX_HTML_BYTES = 2_000_000;
 
+function readPolicy(raw: unknown): AnalysisPolicy {
+  if (!raw || typeof raw !== "object") return DEFAULT_ANALYSIS_POLICY;
+  const input = raw as Record<string, unknown>;
+  const pick = (key: keyof AnalysisPolicy, min: number, max: number) => {
+    const value = input[key];
+    return typeof value === "number" &&
+      Number.isFinite(value) &&
+      value >= min &&
+      value <= max
+      ? Math.round(value)
+      : DEFAULT_ANALYSIS_POLICY[key];
+  };
+  return {
+    staleAfterMonths: pick("staleAfterMonths", 1, 120),
+    minExternalLinks: pick("minExternalLinks", 0, 50),
+    minAttributions: pick("minAttributions", 0, 50),
+  };
+}
+
+function readCrawlerStatus(raw: unknown): CrawlerStatus | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const input = raw as Record<string, unknown>;
+  if (typeof input.checked !== "boolean") return undefined;
+  return {
+    checked: input.checked,
+    googleExtendedBlocked: input.googleExtendedBlocked === true,
+    llmsTxtPresent: input.llmsTxtPresent === true,
+  };
+}
+
 export async function POST(request: Request) {
+  let body: Record<string, unknown>;
   try {
-    const body = (await request.json()) as {
-      html?: unknown;
-      pageId?: unknown;
-      language?: unknown;
-      crawlerStatus?: unknown;
-      policy?: unknown;
-      now?: unknown;
-    };
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return NextResponse.json({ error: "Body must be valid JSON." }, { status: 400 });
+  }
 
-    if (typeof body.html !== "string" || body.html.length === 0) {
-      return NextResponse.json({ error: "html is required" }, { status: 400 });
-    }
+  if (typeof body.html !== "string" || body.html.length === 0) {
+    return NextResponse.json({ error: "html is required" }, { status: 400 });
+  }
 
-    if (new TextEncoder().encode(body.html).byteLength > MAX_HTML_BYTES) {
-      return NextResponse.json(
-        { error: "Rendered HTML is too large to analyze." },
-        { status: 413 }
-      );
-    }
+  if (new TextEncoder().encode(body.html).byteLength > MAX_HTML_BYTES) {
+    return NextResponse.json(
+      { error: "Rendered HTML is too large to analyze." },
+      { status: 413 }
+    );
+  }
 
+  try {
     const signals = extractHtmlSignals(body.html);
-
-    console.log("[analyze] visibleFaqQuestions:", signals.visibleFaqQuestions);
-    console.log("[analyze] hasFaqSchema:", signals.hasFaqSchema);
-    console.log("[analyze] FAQ in HTML?", body.html.includes("warranty period"));
-
-    const crawlerStatus =
-      body.crawlerStatus && typeof body.crawlerStatus === "object"
-        ? (body.crawlerStatus as CrawlerStatus)
-        : undefined;
-
-    const policy: AnalysisPolicy =
-      body.policy && typeof body.policy === "object"
-        ? { ...DEFAULT_ANALYSIS_POLICY, ...(body.policy as AnalysisPolicy) }
-        : DEFAULT_ANALYSIS_POLICY;
-
     const now =
       typeof body.now === "string" && !Number.isNaN(Date.parse(body.now))
         ? new Date(body.now)
         : new Date();
 
-    const rules = runRules(signals, { crawlerStatus, policy, now });
+    const rules = runRules(signals, {
+      crawlerStatus: readCrawlerStatus(body.crawlerStatus),
+      policy: readPolicy(body.policy),
+      now,
+    });
+
     const result = calculateResult(
       rules,
       signals,
@@ -62,9 +80,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json(result);
   } catch (error) {
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Analysis failed." },
-      { status: 500 }
-    );
+    console.error("[analyze] failed", error);
+    return NextResponse.json({ error: "Analysis failed." }, { status: 500 });
   }
 }

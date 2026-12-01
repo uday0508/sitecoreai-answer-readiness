@@ -1,782 +1,583 @@
 "use client";
 
+import type { ClientSDK } from "@sitecore-marketplace-sdk/client";
+import { mdiClose, mdiHelpCircleOutline, mdiMagnify, mdiPlay } from "@mdi/js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Alert, AlertDescription } from "@/src/components/ui/alert";
+import { Badge } from "@/src/components/ui/badge";
+import { Button } from "@/src/components/ui/button";
+import { Card } from "@/src/components/ui/card";
+import { EmptyStates } from "@/src/components/ui/empty-states";
+import { ErrorStates } from "@/src/components/ui/error-states";
+import { Input } from "@/src/components/ui/input";
+import { Progress } from "@/src/components/ui/progress";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/src/components/ui/select";
+import { Skeleton } from "@/src/components/ui/skeleton";
+import { Spinner } from "@/src/components/ui/spinner";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/src/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/src/components/ui/tooltip";
+import { HelpDialog } from "@/src/components/readiness/HelpDialog";
+import { HostStates } from "@/src/components/readiness/HostStates";
+import { readinessBand } from "@/src/components/readiness/meta";
+import { analyzeHtml } from "@/src/lib/analysis";
+import { Icon } from "@/src/lib/icon";
+import { fetchPageHtml, formatGuid, loadSitecoreContextId, unwrap } from "@/src/lib/sitecore";
+import { cn } from "@/src/lib/utils";
 import { useMarketplaceClient } from "@/src/utils/hooks/useMarketplaceClient";
-import { extractHtmlSignals } from "@/src/lib/analysis/html";
-import { runRules } from "@/src/lib/analysis/rules";
-import { calculateResult } from "@/src/lib/analysis/score";
 import type { AnalysisResult } from "@/src/types/analysis";
-import SitePageTree, { NormalizedPage } from "./SitePageTree";
+import SitePageTree, { type NormalizedPage } from "./SitePageTree";
 import SiteReportView from "./SiteReportView";
-import SiteWelcomePanel from "./SiteWelcomePanel";
-import SiteLoadingState from "./SiteLoadingState";
-import SiteErrorState from "./SiteErrorState";
-import HelpModal from "@/src/components/HelpModal";
+import type { PageReport, PageScoreEntry } from "./types";
 
-interface RawSite {
+interface SiteOption {
   id: string;
   name: string;
-  displayName?: string;
-  supportedLanguages?: string[];
-  languages?: string[];
+  displayName: string;
+  languages: string[];
 }
 
-interface RawAgentPage {
-  id?: string;
-  itemId?: string;
-  path?: string;
-  name?: string;
-  displayName?: string;
-}
-
-export interface PageReport {
-  page: NormalizedPage;
-  result: AnalysisResult;
-  language: string;
-}
-
-export interface PageScoreEntry {
-  score: number | null;
-  mode: "scored" | "diagnostic";
-  criticalCount: number;
-  issueCount: number;
-}
-
-const EXCLUDED_PATH_SEGMENTS = [
-  "/Data/",
-  "/Settings/",
-  "/Presentation/",
-  "/Templates/",
-  "/Media/",
-  "/System/",
-];
+/** Item paths under these folders are content data, not navigable pages. */
+const EXCLUDED_PATH_SEGMENTS = ["/Data/", "/Settings/", "/Presentation/", "/Templates/", "/Media/", "/System/"];
+/** Parallel HTML fetches during "Analyze all" — gentle on the Agent API. */
+const BATCH_CONCURRENCY = 3;
 
 function isNavigationPage(path: string): boolean {
-  if (!path) return false;
-  const normalized = path.endsWith("/") ? path : path + "/";
+  const normalized = path.endsWith("/") ? path : `${path}/`;
   return !EXCLUDED_PATH_SEGMENTS.some((seg) => normalized.includes(seg));
 }
 
-function resolveLanguages(site: RawSite | null): string[] {
-  if (!site) return ["en"];
-  const langs = site.supportedLanguages ?? site.languages ?? ["en"];
-  return [...langs].sort((a, b) => {
+function sortLanguages(langs: string[]): string[] {
+  return [...new Set(langs)].sort((a, b) => {
     if (a.toLowerCase() === "en") return -1;
     if (b.toLowerCase() === "en") return 1;
     return a.localeCompare(b);
   });
 }
 
-function formatGuid(id: string): string {
-  if (!id) return "";
-  if (id.includes("-")) return id;
-  if (id.length === 32) {
-    return `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;
-  }
-  return id;
+function toEntry(result: AnalysisResult): PageScoreEntry {
+  return {
+    score: result.score,
+    mode: result.mode,
+    criticalCount: result.findings.filter((f) => f.severity === "error").length,
+    issueCount: result.findings.filter((f) => f.severity === "error" || f.severity === "warning").length,
+  };
 }
 
-function extractAgentPageArray(raw: unknown, depth = 0): RawAgentPage[] {
-  if (depth > 6) return [];
-  if (!raw) return [];
-  if (Array.isArray(raw)) {
-    const first = raw[0];
-    if (!first || typeof first !== "object") return [];
-    const obj = first as Record<string, unknown>;
-    if ("id" in obj || "itemId" in obj || "path" in obj) {
-      return raw as RawAgentPage[];
+function buildPageTree(pages: NormalizedPage[]): NormalizedPage | null {
+  if (pages.length === 0) return null;
+  const sorted = [...pages].sort((a, b) => a.path.localeCompare(b.path));
+  const lookup = new Map<string, NormalizedPage>();
+  for (const p of sorted) lookup.set(p.path, { ...p, depth: 0, children: [] });
+  const root = lookup.get(sorted[0].path)!;
+
+  for (const p of sorted.slice(1)) {
+    const node = lookup.get(p.path)!;
+    let parentPath = p.path;
+    let parent: NormalizedPage | undefined;
+    while (parentPath.includes("/")) {
+      parentPath = parentPath.slice(0, parentPath.lastIndexOf("/"));
+      parent = lookup.get(parentPath);
+      if (parent) break;
     }
-    return [];
+    (parent ?? root).children.push(node);
   }
-  if (typeof raw !== "object") return [];
-  const obj = raw as Record<string, unknown>;
-  for (const key of ["pages", "results", "items", "data"]) {
-    if (Array.isArray(obj[key])) {
-      const found = extractAgentPageArray(obj[key], depth + 1);
-      if (found.length > 0) return found;
-    }
-  }
-  for (const value of Object.values(obj)) {
-    if (value && typeof value === "object") {
-      const found = extractAgentPageArray(value, depth + 1);
-      if (found.length > 0) return found;
-    }
-  }
-  return [];
+
+  const assignDepth = (node: NormalizedPage, depth: number) => {
+    node.depth = depth;
+    node.children.sort((a, b) => a.name.localeCompare(b.name));
+    node.children.forEach((c) => assignDepth(c, depth + 1));
+  };
+  assignDepth(root, 0);
+  return root;
 }
 
-function normalizeAgentPage(raw: RawAgentPage): NormalizedPage | null {
-  const rawId = raw.itemId ?? raw.id ?? "";
-  if (!rawId) return null;
-  const path = raw.path ?? "";
-  if (!path) return null;
-  if (!isNavigationPage(path)) return null;
-  const trimmed = path.replace(/\/$/, "");
-  const segments = trimmed.split("/").filter(Boolean);
-  const fallbackName = segments.length > 0 ? segments[segments.length - 1] : "Home";
-  const name = (raw.name ?? raw.displayName ?? "").trim() || fallbackName;
-  return { itemId: formatGuid(rawId), path, name, depth: 0, children: [] };
+async function loadSites(client: ClientSDK, sitecoreContextId: string): Promise<SiteOption[]> {
+  const res = await client.query("xmc.sites.listSites", { params: { query: { sitecoreContextId } } });
+  const sites = unwrap(res) ?? [];
+  return sites
+    .filter((s) => s.name)
+    .map((s) => ({
+      id: s.id ?? s.name!,
+      name: s.name!,
+      displayName: s.displayName || s.name!,
+      languages: sortLanguages(s.supportedLanguages ?? s.languages ?? ["en"]),
+    }));
 }
 
-function extractHtml(raw: unknown, depth = 0): string | null {
-  if (depth > 6) return null;
-  if (typeof raw === "string" && raw.length > 0) return raw;
-  if (!raw || typeof raw !== "object") return null;
-  const obj = raw as Record<string, unknown>;
-  for (const key of ["html", "content", "body"]) {
-    if (typeof obj[key] === "string" && (obj[key] as string).length > 0) {
-      return obj[key] as string;
-    }
-  }
-  for (const value of Object.values(obj)) {
-    if (value && typeof value === "object") {
-      const found = extractHtml(value, depth + 1);
-      if (found) return found;
-    }
-  }
-  return null;
+async function loadPages(
+  client: ClientSDK,
+  params: { siteName: string; language: string; sitecoreContextId: string }
+): Promise<NormalizedPage | null> {
+  const res = await client.query("xmc.agent.sitesGetAllPagesBySite", {
+    params: {
+      path: { siteName: params.siteName },
+      query: { language: params.language, sitecoreContextId: params.sitecoreContextId },
+    },
+  });
+  const pages = (unwrap(res) ?? [])
+    .filter((p) => p.id && p.path && isNavigationPage(p.path))
+    .map((p): NormalizedPage => {
+      const segments = p.path.replace(/\/$/, "").split("/").filter(Boolean);
+      return {
+        itemId: formatGuid(p.id),
+        path: p.path,
+        name: segments.at(-1) ?? "Home",
+        depth: 0,
+        children: [],
+      };
+    });
+  return buildPageTree(pages);
 }
-
-type View = "tree" | "priority";
 
 export default function SiteAnalysisView() {
-  const { client, error: clientError, isInitialized } = useMarketplaceClient();
+  const { client, status, error: clientError, retry } = useMarketplaceClient();
 
-  const [sites, setSites] = useState<RawSite[]>([]);
-  const [selectedSiteName, setSelectedSiteName] = useState<string>("");
-  const [selectedLanguage, setSelectedLanguage] = useState<string>("");
-  const [sitecoreContextId, setSitecoreContextId] = useState<string | null>(null);
-  const [bootstrapped, setBootstrapped] = useState(false);
+  const [contextId, setContextId] = useState<string | null>(null);
+  const [sites, setSites] = useState<SiteOption[]>([]);
+  const [siteName, setSiteName] = useState("");
+  const [language, setLanguage] = useState("");
+  const [bootError, setBootError] = useState<string | null>(null);
 
-  const [pages, setPages] = useState<NormalizedPage[]>([]);
-  const [pagesLoading, setPagesLoading] = useState(false);
-  const [pagesError, setPagesError] = useState<string | null>(null);
+  /** Page tree for a site+language scope; loading is derived from the scope key. */
+  const [loaded, setLoaded] = useState<{ key: string; tree: NormalizedPage | null; error: string | null } | null>(
+    null
+  );
+  const [filter, setFilter] = useState("");
 
   const [selectedPage, setSelectedPage] = useState<NormalizedPage | null>(null);
   const [report, setReport] = useState<PageReport | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
 
-  const [scoreByPageId, setScoreByPageId] = useState<Map<string, PageScoreEntry>>(new Map());
-  const [view, setView] = useState<View>("tree");
+  const [scores, setScores] = useState<Map<string, PageScoreEntry>>(new Map());
   const [helpOpen, setHelpOpen] = useState(false);
+  const [batch, setBatch] = useState<{ running: boolean; done: number; total: number; failed: number }>({
+    running: false,
+    done: 0,
+    total: 0,
+    failed: 0,
+  });
 
-  const [batchRunning, setBatchRunning] = useState(false);
-  const [batchProgress, setBatchProgress] = useState({ done: 0, total: 0, current: "" });
+  const scoresRef = useRef(scores);
+  useEffect(() => {
+    scoresRef.current = scores;
+  }, [scores]);
   const batchCancelRef = useRef(false);
+  const reportRequestRef = useRef(0);
 
-  const selectedSite = sites.find((s) => s.name === selectedSiteName) ?? null;
-  const availableLanguages = resolveLanguages(selectedSite);
+  const site = sites.find((s) => s.name === siteName) ?? null;
+  const languages = site?.languages ?? [];
+  const scopeKey = contextId && siteName && language ? `${siteName}:${language}` : null;
+  const isCurrentScope = loaded !== null && loaded.key === scopeKey;
+  const tree = isCurrentScope ? loaded.tree : null;
+  const pagesError = isCurrentScope ? loaded.error : null;
+  const pagesLoading = scopeKey !== null && !isCurrentScope;
 
   const flatPages = useMemo(() => {
     const out: NormalizedPage[] = [];
-    const walk = (node: NormalizedPage) => {
-      out.push(node);
-      node.children.forEach(walk);
+    const walk = (n: NormalizedPage) => {
+      out.push(n);
+      n.children.forEach(walk);
     };
-    if (pages.length > 0) walk(pages[0]);
+    if (tree) walk(tree);
     return out;
-  }, [pages]);
+  }, [tree]);
 
-  const siteStats = useMemo(() => {
-    const analyzed = Array.from(scoreByPageId.values()).filter(
-      (s) => s.mode === "scored" && s.score !== null
-    );
-    const total = flatPages.length;
-    const analyzedCount = analyzed.length;
-    const unanalyzed = Math.max(0, total - analyzedCount);
-
-    const siteAverage =
-      analyzed.length > 0
-        ? Math.round(
-            analyzed.reduce((sum, s) => sum + (s.score ?? 0), 0) / analyzed.length
-          )
-        : null;
-
-    const criticalPages = analyzed.filter((s) => s.criticalCount > 0).length;
-    const needsImprovement = analyzed.filter((s) => (s.score ?? 0) < 60).length;
-
-    const distribution = {
-      good: analyzed.filter((s) => (s.score ?? 0) >= 80).length,
-      needsWork: analyzed.filter(
-        (s) => (s.score ?? 0) >= 60 && (s.score ?? 0) < 80
-      ).length,
-      significant: analyzed.filter(
-        (s) => (s.score ?? 0) >= 35 && (s.score ?? 0) < 60
-      ).length,
-      notReady: analyzed.filter((s) => (s.score ?? 0) < 35).length,
-    };
-
+  const stats = useMemo(() => {
+    const scored = [...scores.values()].filter((s) => s.mode === "scored" && s.score !== null);
+    const values = scored.map((s) => s.score as number);
     return {
-      total,
-      analyzedCount,
-      unanalyzed,
-      siteAverage,
-      criticalPages,
-      needsImprovement,
-      distribution,
+      total: flatPages.length,
+      analyzed: scores.size,
+      average: values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : null,
+      critical: scored.filter((s) => s.criticalCount > 0).length,
+      below60: values.filter((v) => v < 60).length,
+      distribution: {
+        good: values.filter((v) => v >= 80).length,
+        needsWork: values.filter((v) => v >= 60 && v < 80).length,
+        gaps: values.filter((v) => v >= 35 && v < 60).length,
+        notReady: values.filter((v) => v < 35).length,
+      },
     };
-  }, [scoreByPageId, flatPages]);
+  }, [scores, flatPages.length]);
 
-  const priorityPages = useMemo(() => {
-    return flatPages
-      .map((page) => {
-        const entry = scoreByPageId.get(page.itemId);
-        return { page, entry };
-      })
-      .filter(({ entry }) => entry && entry.mode === "scored" && entry.score !== null)
-      .sort((a, b) => {
-        const sa = a.entry?.score ?? 100;
-        const sb = b.entry?.score ?? 100;
-        return sa - sb;
-      })
-      .slice(0, 10);
-  }, [flatPages, scoreByPageId]);
+  const priority = useMemo(
+    () =>
+      flatPages
+        .map((page) => ({ page, entry: scores.get(page.itemId) }))
+        .filter((x): x is { page: NormalizedPage; entry: PageScoreEntry } =>
+          Boolean(x.entry && x.entry.mode === "scored" && x.entry.score !== null)
+        )
+        .sort((a, b) => (a.entry.score ?? 100) - (b.entry.score ?? 100))
+        .slice(0, 15),
+    [flatPages, scores]
+  );
 
+  // Bootstrap: context ID + site list.
   useEffect(() => {
-    if (!isInitialized || !client || bootstrapped) return;
+    if (!client) return;
     let cancelled = false;
-
-    const bootstrap = async () => {
+    (async () => {
       try {
-        const appRes = await client.query("application.context");
-        const appData = (appRes as { data?: unknown }).data ?? appRes;
-        const access = (appData as {
-          resourceAccess?: Array<{ context?: { live?: string } }>;
-        }).resourceAccess;
-        const ctxId = access?.[0]?.context?.live;
-        if (!ctxId) throw new Error("Sitecore context ID unavailable.");
+        const ctx = await loadSitecoreContextId(client);
+        const list = await loadSites(client, ctx);
         if (cancelled) return;
-        setSitecoreContextId(ctxId);
-
-        const sitesRes = await client.query("xmc.sites.listSites", {
-          params: { query: { sitecoreContextId: ctxId } },
-        });
-        const sitesData = (sitesRes as { data?: unknown }).data ?? sitesRes;
-        const rawSites = Array.isArray(sitesData)
-          ? sitesData
-          : (sitesData as { data?: unknown[] }).data ?? [];
-        const loadedSites = rawSites as RawSite[];
-
-        if (cancelled) return;
-        if (loadedSites.length === 0) {
-          throw new Error("No sites available in this environment.");
-        }
-
-        setSites(loadedSites);
-        const firstSite = loadedSites[0];
-        setSelectedSiteName(firstSite.name);
-        setSelectedLanguage(resolveLanguages(firstSite)[0] ?? "en");
-        setBootstrapped(true);
+        if (list.length === 0) throw new Error("No sites are available in this environment.");
+        setContextId(ctx);
+        setSites(list);
+        setSiteName(list[0].name);
+        setLanguage(list[0].languages[0] ?? "en");
       } catch (e) {
-        if (!cancelled) {
-          setPagesError(e instanceof Error ? e.message : "Failed to load sites.");
-          setBootstrapped(true);
-        }
+        if (!cancelled) setBootError(e instanceof Error ? e.message : "Failed to load sites.");
       }
+    })();
+    return () => {
+      cancelled = true;
     };
+  }, [client]);
 
-    void bootstrap();
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, isInitialized]);
-
+  // Load the page tree whenever the site/language scope changes.
   useEffect(() => {
-    if (!selectedSite) return;
-    const langs = resolveLanguages(selectedSite);
-    if (!langs.includes(selectedLanguage)) setSelectedLanguage(langs[0] ?? "en");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedSite, selectedLanguage]);
-
-  useEffect(() => {
-    if (!client || !sitecoreContextId || !selectedSiteName || !selectedLanguage) return;
+    if (!client || !contextId || !scopeKey) return;
     let cancelled = false;
-    setPagesLoading(true);
-    setPagesError(null);
-    setPages([]);
-    setSelectedPage(null);
-    setReport(null);
-    setScoreByPageId(new Map());
-
-    const load = async () => {
-      try {
-        const res = await client.query("xmc.agent.sitesGetAllPagesBySite", {
-          params: {
-            path: { siteName: selectedSiteName },
-            query: { sitecoreContextId, language: selectedLanguage },
-          },
-        });
-        if (cancelled) return;
-        const rawPages = extractAgentPageArray(res);
-        const normalized = rawPages
-          .map((p) => normalizeAgentPage(p))
-          .filter((p): p is NormalizedPage => p !== null);
-        if (normalized.length === 0) {
-          setPages([]);
-          return;
-        }
-        setPages(buildPageTree(normalized));
-      } catch (e) {
-        if (!cancelled) {
-          setPagesError(e instanceof Error ? e.message : "Failed to load pages.");
-        }
-      } finally {
-        if (!cancelled) setPagesLoading(false);
-      }
+    const [scopeSite, scopeLanguage] = scopeKey.split(":");
+    loadPages(client, { siteName: scopeSite, language: scopeLanguage, sitecoreContextId: contextId })
+      .then((root) => !cancelled && setLoaded({ key: scopeKey, tree: root, error: null }))
+      .catch(
+        (e) =>
+          !cancelled &&
+          setLoaded({ key: scopeKey, tree: null, error: e instanceof Error ? e.message : "Failed to load pages." })
+      );
+    return () => {
+      cancelled = true;
     };
+  }, [client, contextId, scopeKey]);
 
-    void load();
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, sitecoreContextId, selectedSiteName, selectedLanguage]);
+  /** Switching site or language invalidates the selection, report, and scores. */
+  const changeScope = useCallback(
+    (next: { site?: string; language?: string }) => {
+      batchCancelRef.current = true;
+      reportRequestRef.current++;
+      setSelectedPage(null);
+      setReport(null);
+      setReportError(null);
+      setReportLoading(false);
+      setScores(new Map());
+      setFilter("");
+      if (next.site !== undefined) {
+        const nextSite = sites.find((s) => s.name === next.site);
+        setSiteName(next.site);
+        if (nextSite && !nextSite.languages.includes(language)) setLanguage(nextSite.languages[0] ?? "en");
+      }
+      if (next.language !== undefined) setLanguage(next.language);
+    },
+    [sites, language]
+  );
 
-  const analyzePage = useCallback(
+  const analyzeOne = useCallback(
+    async (page: NormalizedPage): Promise<AnalysisResult> => {
+      if (!client || !contextId) throw new Error("Not connected to SitecoreAI.");
+      const html = await fetchPageHtml(client, { pageId: page.itemId, language, sitecoreContextId: contextId });
+      return analyzeHtml(html, { pageId: page.itemId, language });
+    },
+    [client, contextId, language]
+  );
+
+  const openPage = useCallback(
     async (page: NormalizedPage) => {
-      if (!client || !sitecoreContextId) return;
+      const requestId = ++reportRequestRef.current;
       setSelectedPage(page);
       setReportLoading(true);
       setReport(null);
       setReportError(null);
-
       try {
-        const htmlRes = await client.query("xmc.agent.pagesGetPageHtml", {
-          params: {
-            path: { pageId: page.itemId },
-            query: { sitecoreContextId, language: selectedLanguage },
-          },
-        });
-        const html = extractHtml(htmlRes);
-        if (!html) {
-          setReportError("The page did not return rendered HTML.");
-          return;
-        }
-        const signals = extractHtmlSignals(html);
-        const rules = runRules(signals);
-        const result = calculateResult(rules, signals, page.itemId, selectedLanguage);
-
-        setReport({ page, result, language: selectedLanguage });
-
-        const criticalCount = result.findings.filter((f) => f.severity === "error").length;
-        const issueCount = result.findings.filter(
-          (f) => f.severity === "error" || f.severity === "warning"
-        ).length;
-
-        setScoreByPageId((prev) => {
-          const next = new Map(prev);
-          next.set(page.itemId, {
-            score: result.score,
-            mode: result.mode,
-            criticalCount,
-            issueCount,
-          });
-          return next;
-        });
+        const result = await analyzeOne(page);
+        if (requestId !== reportRequestRef.current) return;
+        setReport({ page, result, language });
+        setScores((prev) => new Map(prev).set(page.itemId, toEntry(result)));
       } catch (e) {
+        if (requestId !== reportRequestRef.current) return;
         setReportError(e instanceof Error ? e.message : "Analysis failed.");
       } finally {
-        setReportLoading(false);
+        if (requestId === reportRequestRef.current) setReportLoading(false);
       }
     },
-    [client, sitecoreContextId, selectedLanguage]
+    [analyzeOne, language]
   );
 
-  const runBatchAnalysis = useCallback(async () => {
-    if (!client || !sitecoreContextId || batchRunning) return;
+  const runBatch = useCallback(async () => {
+    if (batch.running) return;
+    const queue = flatPages.filter((p) => !scoresRef.current.has(p.itemId));
     batchCancelRef.current = false;
-    setBatchRunning(true);
-    setBatchProgress({ done: 0, total: flatPages.length, current: "" });
+    setBatch({ running: true, done: 0, total: queue.length, failed: 0 });
 
-    for (let i = 0; i < flatPages.length; i++) {
-      if (batchCancelRef.current) break;
-      const page = flatPages[i];
-      if (scoreByPageId.has(page.itemId)) {
-        setBatchProgress({
-          done: i + 1,
-          total: flatPages.length,
-          current: page.name,
-        });
-        continue;
-      }
-      setBatchProgress({
-        done: i,
-        total: flatPages.length,
-        current: page.name,
-      });
-      try {
-        const htmlRes = await client.query("xmc.agent.pagesGetPageHtml", {
-          params: {
-            path: { pageId: page.itemId },
-            query: { sitecoreContextId, language: selectedLanguage },
-          },
-        });
-        const html = extractHtml(htmlRes);
-        if (html) {
-          const signals = extractHtmlSignals(html);
-          const rules = runRules(signals);
-          const result = calculateResult(rules, signals, page.itemId, selectedLanguage);
-          const criticalCount = result.findings.filter((f) => f.severity === "error").length;
-          const issueCount = result.findings.filter(
-            (f) => f.severity === "error" || f.severity === "warning"
-          ).length;
-          setScoreByPageId((prev) => {
-            const next = new Map(prev);
-            next.set(page.itemId, {
-              score: result.score,
-              mode: result.mode,
-              criticalCount,
-              issueCount,
-            });
-            return next;
-          });
+    let cursor = 0;
+    const worker = async () => {
+      while (!batchCancelRef.current && cursor < queue.length) {
+        const page = queue[cursor++];
+        try {
+          const result = await analyzeOne(page);
+          if (batchCancelRef.current) return;
+          setScores((prev) => new Map(prev).set(page.itemId, toEntry(result)));
+        } catch {
+          setBatch((b) => ({ ...b, failed: b.failed + 1 }));
         }
-      } catch {
-        // Continue on failure.
+        setBatch((b) => ({ ...b, done: b.done + 1 }));
       }
-      setBatchProgress({
-        done: i + 1,
-        total: flatPages.length,
-        current: page.name,
-      });
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(BATCH_CONCURRENCY, queue.length) }, worker));
+    setBatch((b) => ({ ...b, running: false }));
+  }, [batch.running, flatPages, analyzeOne]);
 
-    setBatchRunning(false);
-    batchCancelRef.current = false;
-  }, [client, sitecoreContextId, selectedLanguage, flatPages, scoreByPageId, batchRunning]);
-
-  const cancelBatch = useCallback(() => {
-    batchCancelRef.current = true;
-  }, []);
-
+  const currentIndex = selectedPage ? flatPages.findIndex((p) => p.path === selectedPage.path) : -1;
   const goPrev = useCallback(() => {
-    if (!selectedPage) return;
-    const idx = flatPages.findIndex((p) => p.path === selectedPage.path);
-    if (idx > 0) analyzePage(flatPages[idx - 1]);
-  }, [selectedPage, flatPages, analyzePage]);
-
+    if (currentIndex > 0) void openPage(flatPages[currentIndex - 1]);
+  }, [currentIndex, flatPages, openPage]);
   const goNext = useCallback(() => {
-    if (!selectedPage) return;
-    const idx = flatPages.findIndex((p) => p.path === selectedPage.path);
-    if (idx >= 0 && idx < flatPages.length - 1) analyzePage(flatPages[idx + 1]);
-  }, [selectedPage, flatPages, analyzePage]);
+    if (currentIndex >= 0 && currentIndex < flatPages.length - 1) void openPage(flatPages[currentIndex + 1]);
+  }, [currentIndex, flatPages, openPage]);
 
-  const currentIndex = useMemo(() => {
-    if (!selectedPage) return -1;
-    return flatPages.findIndex((p) => p.path === selectedPage.path);
-  }, [flatPages, selectedPage]);
+  if (status !== "ready") {
+    return <HostStates status={status} error={clientError} onRetry={retry} surface="SitecoreAI full-screen app" />;
+  }
 
-  if (clientError) {
+  if (bootError) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 p-8">
-        <div className="max-w-md rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800">
-          Marketplace SDK initialization failed: {clientError.message}
-        </div>
+      <div className="flex h-screen items-center justify-center p-8">
+        <ErrorStates variant="generic" title="Couldn't load sites" description={bootError} actions={null} />
       </div>
     );
   }
 
-  if (!isInitialized) return <SiteLoadingState message="Initializing…" />;
+  const unanalyzed = flatPages.length - scores.size;
 
   return (
-    <div className="flex h-screen flex-col bg-slate-50">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="flex w-full flex-wrap items-center justify-between gap-3 px-6 py-3">
-          <div className="flex items-center gap-3">
-            <span className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600">
-              AEO / GEO
-            </span>
-
-            <div className="flex items-center gap-1.5">
-              <select
-                value={selectedSiteName}
-                onChange={(e) => setSelectedSiteName(e.target.value)}
-                disabled={sites.length === 0 || pagesLoading}
-                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 outline-none focus:border-slate-400 disabled:opacity-50"
-              >
-                {sites.map((s) => (
-                  <option key={s.id} value={s.name}>
-                    {s.displayName ?? s.name}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                value={selectedLanguage}
-                onChange={(e) => setSelectedLanguage(e.target.value)}
-                disabled={availableLanguages.length === 0 || pagesLoading}
-                className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 outline-none focus:border-slate-400 disabled:opacity-50"
-              >
-                {availableLanguages.map((lang) => (
-                  <option key={lang} value={lang}>
-                    {lang}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setHelpOpen(true)}
-              title="How this score is calculated"
-              aria-label="How this score is calculated"
-              className="flex h-7 w-7 items-center justify-center rounded-full border border-slate-200 bg-white text-[11px] font-semibold text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900"
-            >
-              ?
-            </button>
-
-            {flatPages.length > 0 && (
-              <button
-                type="button"
-                onClick={runBatchAnalysis}
-                disabled={batchRunning}
-                className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {batchRunning ? (
-                  <>
-                    <span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-300 border-t-slate-700" />
-                    {batchProgress.done}/{batchProgress.total}
-                  </>
-                ) : (
-                  <>
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-3.5 w-3.5">
-                      <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
-                      <path d="M21 3v5h-5" />
-                      <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
-                      <path d="M3 21v-5h5" />
-                    </svg>
-                    Analyze all
-                  </>
-                )}
-              </button>
-            )}
-          </div>
+    <div className="flex h-screen flex-col bg-subtle-bg">
+      {/* App bar */}
+      <header className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border-color bg-body-bg px-6 py-3">
+        <div className="mr-2">
+          <div className="text-3xs font-semibold uppercase tracking-wider text-subtle-text">Answer readiness</div>
+          <h1 className="text-lg font-semibold leading-tight text-body-text">Site overview</h1>
         </div>
 
-        {batchRunning && (
-          <div className="border-t border-slate-100 bg-slate-50/60 px-6 py-2">
-            <div className="flex items-center gap-3">
-              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-200">
-                <div
-                  className="h-full rounded-full bg-slate-900 transition-all"
-                  style={{
-                    width: `${
-                      batchProgress.total > 0
-                        ? Math.round((batchProgress.done / batchProgress.total) * 100)
-                        : 0
-                    }%`,
-                  }}
-                />
-              </div>
-              <span className="shrink-0 text-[11px] text-slate-500">
-                {batchProgress.done} of {batchProgress.total}
-                {batchProgress.current && (
-                  <span className="ml-1 text-slate-400">
-                    · {batchProgress.current}
-                  </span>
-                )}
-              </span>
-              <button
-                type="button"
-                onClick={cancelBatch}
-                className="shrink-0 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10.5px] font-medium text-slate-600 transition-colors hover:bg-slate-50"
-              >
-                Cancel
-              </button>
-            </div>
+        <Select value={siteName} onValueChange={(v) => changeScope({ site: v })} disabled={sites.length === 0 || batch.running}>
+          <SelectTrigger size="sm" className="min-w-44" aria-label="Site">
+            <SelectValue placeholder="Select a site" />
+          </SelectTrigger>
+          <SelectContent>
+            {sites.map((s) => (
+              <SelectItem key={s.id} value={s.name}>
+                {s.displayName}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+
+        <Select value={language} onValueChange={(v) => changeScope({ language: v })} disabled={languages.length === 0 || batch.running}>
+          <SelectTrigger size="sm" className="min-w-24" aria-label="Language">
+            <SelectValue placeholder="Language" />
+          </SelectTrigger>
+          <SelectContent>
+            {languages.map((l) => (
+              <SelectItem key={l} value={l}>
+                {l}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+
+        <div className="ml-auto flex items-center gap-2">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button variant="ghost" colorScheme="neutral" size="icon-sm" onClick={() => setHelpOpen(true)} aria-label="How this score is calculated">
+                <Icon path={mdiHelpCircleOutline} className="size-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>How the score works</TooltipContent>
+          </Tooltip>
+          {batch.running ? (
+            <Button variant="outline" colorScheme="neutral" size="sm" onClick={() => (batchCancelRef.current = true)}>
+              <Icon path={mdiClose} className="size-4" />
+              Stop
+            </Button>
+          ) : flatPages.length > 0 && unanalyzed === 0 ? (
+            <Badge colorScheme="success" size="lg">
+              All {flatPages.length} pages analyzed
+            </Badge>
+          ) : (
+            <Button size="sm" onClick={() => void runBatch()} disabled={flatPages.length === 0}>
+              <Icon path={mdiPlay} className="size-4" />
+              {scores.size > 0 ? `Analyze remaining ${unanalyzed}` : "Analyze all pages"}
+            </Button>
+          )}
+        </div>
+
+        {batch.running && (
+          <div className="flex w-full items-center gap-3" role="status" aria-live="polite">
+            <Progress value={batch.total ? Math.round((batch.done / batch.total) * 100) : 0} className="h-1.5 flex-1" />
+            <span className="shrink-0 text-xs tabular-nums text-subtle-text">
+              {batch.done} of {batch.total}
+              {batch.failed > 0 && ` · ${batch.failed} failed`}
+            </span>
           </div>
         )}
       </header>
 
-      {pages.length > 0 && (
-        <section className="border-b border-slate-200 bg-white">
-          <div className="flex w-full flex-wrap items-center gap-x-6 gap-y-3 px-6 py-3">
-            <Metric
-              label="Analyzed"
-              value={`${siteStats.analyzedCount}/${siteStats.total}`}
-              sub={siteStats.unanalyzed > 0 ? `${siteStats.unanalyzed} remaining` : undefined}
-            />
-            <Divider />
-            <Metric
-              label="Site average"
-              value={siteStats.siteAverage !== null ? `${siteStats.siteAverage}/100` : "—"}
-              valueClass={scoreTone(siteStats.siteAverage)}
-            />
-            <Divider />
-            <Metric
-              label="With critical errors"
-              value={String(siteStats.criticalPages)}
-              valueClass={siteStats.criticalPages > 0 ? "text-red-700" : "text-slate-900"}
-            />
-            <Divider />
-            <Metric
-              label="Below 60"
-              value={String(siteStats.needsImprovement)}
-              valueClass={siteStats.needsImprovement > 0 ? "text-amber-700" : "text-slate-900"}
-            />
-            <Divider />
-            <div className="flex items-center gap-1">
-              {(["good", "needsWork", "significant", "notReady"] as const).map((k) => {
-                const count = siteStats.distribution[k];
-                const color =
-                  k === "good"
-                    ? "bg-emerald-500"
-                    : k === "needsWork"
-                    ? "bg-amber-500"
-                    : k === "significant"
-                    ? "bg-orange-500"
-                    : "bg-red-500";
-                return (
-                  <span
-                    key={k}
-                    className={`inline-block h-3 w-3 rounded-sm ${color}`}
-                    title={`${count} pages`}
-                  />
-                );
-              })}
-              <span className="ml-1 text-[11px] text-slate-500">distribution</span>
-            </div>
+      {/* Summary */}
+      {tree && <SummaryStrip stats={stats} />}
 
-            <div className="ml-auto flex items-center gap-1 rounded-md bg-slate-100 p-0.5">
-              <button
-                type="button"
-                onClick={() => setView("tree")}
-                className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                  view === "tree"
-                    ? "bg-white text-slate-900 shadow-sm"
-                    : "text-slate-500 hover:text-slate-700"
-                }`}
-              >
-                Pages
-              </button>
-              <button
-                type="button"
-                onClick={() => setView("priority")}
-                className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                  view === "priority"
-                    ? "bg-white text-slate-900 shadow-sm"
-                    : "text-slate-500 hover:text-slate-700"
-                }`}
-              >
-                Priority
-              </button>
-            </div>
-          </div>
-        </section>
-      )}
+      <div className="flex min-h-0 flex-1">
+        {/* Navigator */}
+        <aside className="flex w-80 shrink-0 flex-col border-r border-border-color bg-body-bg">
+          <Tabs defaultValue="pages" className="min-h-0 flex-1 gap-0">
+            <TabsList className="w-full shrink-0 justify-start border-b border-border-color px-2">
+              <TabsTrigger value="pages">Pages · {flatPages.length}</TabsTrigger>
+              <TabsTrigger value="priority">Lowest scores</TabsTrigger>
+            </TabsList>
 
-      <div className="flex flex-1 overflow-hidden">
-        {view === "tree" && (
-          <aside className="flex w-72 shrink-0 flex-col overflow-hidden border-r border-slate-200 bg-white">
-            <div className="border-b border-slate-100 px-4 py-2.5">
-              <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-slate-500">
-                Pages
-              </div>
-            </div>
-            <div className="flex-1 overflow-y-auto px-2 py-2">
-              {pagesLoading && (
-                <div className="flex items-center gap-2 px-2 py-3 text-[11.5px] text-slate-500">
-                  <span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-300 border-t-slate-700" />
-                  Loading pages…
-                </div>
-              )}
-              {!pagesLoading && pagesError && (
-                <div className="px-2 py-3 text-[11.5px] text-red-700">{pagesError}</div>
-              )}
-              {!pagesLoading && !pagesError && pages.length > 0 && (
-                <SitePageTree
-                  root={pages[0]}
-                  selectedPath={selectedPage?.path ?? null}
-                  scoreByPageId={scoreByPageId}
-                  onSelect={analyzePage}
+            <TabsContent value="pages" className="flex min-h-0 flex-col">
+              <div className="relative shrink-0 p-3">
+                <Icon path={mdiMagnify} className="pointer-events-none absolute left-5.5 top-1/2 size-4 -translate-y-1/2 text-subtle-text" />
+                <Input
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  placeholder="Filter pages"
+                  aria-label="Filter pages"
+                  className="h-8 pl-8 text-sm"
                 />
-              )}
-            </div>
-          </aside>
-        )}
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+                {pagesLoading && (
+                  <div className="flex flex-col gap-2 px-2" aria-busy="true">
+                    {Array.from({ length: 8 }).map((_, i) => (
+                      <Skeleton key={i} className="h-6" style={{ marginLeft: (i % 3) * 16 }} />
+                    ))}
+                  </div>
+                )}
+                {pagesError && (
+                  <Alert variant="danger" className="mx-1">
+                    <AlertDescription>{pagesError}</AlertDescription>
+                  </Alert>
+                )}
+                {tree && (
+                  <SitePageTree
+                    key={`${siteName}:${language}`}
+                    root={tree}
+                    selectedPath={selectedPage?.path ?? null}
+                    scoreByPageId={scores}
+                    onSelect={(p) => void openPage(p)}
+                    filter={filter.trim().toLowerCase()}
+                  />
+                )}
+              </div>
+            </TabsContent>
 
-        {view === "priority" && (
-          <aside className="flex w-96 shrink-0 flex-col overflow-hidden border-r border-slate-200 bg-white">
-            <div className="border-b border-slate-100 px-4 py-3">
-              <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-slate-500">
-                Priority improvements
-              </div>
-              <div className="mt-0.5 text-[10.5px] text-slate-400">
-                Ranked by score. Analyze pages to populate.
-              </div>
-            </div>
-            <div className="flex-1 overflow-y-auto">
-              {priorityPages.length === 0 && (
-                <div className="px-4 py-4 text-[11.5px] text-slate-500">
-                  No pages analyzed yet. Click a page in the tree or use
-                  Analyze all.
-                </div>
-              )}
-              <ul className="divide-y divide-slate-100">
-                {priorityPages.map(({ page, entry }, index) => (
-                  <li key={page.itemId}>
-                    <button
-                      type="button"
-                      onClick={() => analyzePage(page)}
-                      className={`flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-slate-50 ${
-                        selectedPage?.path === page.path ? "bg-slate-50" : ""
-                      }`}
-                    >
-                      <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-100 text-[10.5px] font-bold text-slate-600">
-                        {index + 1}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-start justify-between gap-2">
-                          <span className="truncate text-[12px] font-semibold text-slate-900">
-                            {page.name}
+            <TabsContent value="priority" className="min-h-0 overflow-y-auto">
+              {priority.length === 0 ? (
+                <p className="px-4 py-6 text-sm text-subtle-text">
+                  No pages analyzed yet. Select a page or run “Analyze all pages”.
+                </p>
+              ) : (
+                <ol className="divide-y divide-border-color">
+                  {priority.map(({ page, entry }, i) => {
+                    const band = readinessBand(entry.score);
+                    return (
+                      <li key={page.itemId}>
+                        <button
+                          type="button"
+                          onClick={() => void openPage(page)}
+                          className={cn(
+                            "flex w-full items-start gap-3 px-4 py-3 text-left hover:bg-neutral-bg focus-visible:outline-2 focus-visible:outline-ring",
+                            selectedPage?.path === page.path && "bg-primary-bg"
+                          )}
+                        >
+                          <span className="mt-0.5 w-4 shrink-0 text-right text-xs tabular-nums text-subtle-text">
+                            {i + 1}
                           </span>
-                          <span
-                            className={`shrink-0 text-[12.5px] font-bold ${scoreTone(
-                              entry?.score ?? null
-                            )}`}
-                          >
-                            {entry?.score ?? "—"}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2 text-[10.5px] text-slate-500">
-                          {entry && entry.criticalCount > 0 && (
-                            <span className="font-medium text-red-700">
-                              {entry.criticalCount} critical
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-sm font-semibold text-body-text">{page.name}</span>
+                            <span className="block truncate text-2xs text-subtle-text">{page.path}</span>
+                            <span className="mt-1 flex gap-1">
+                              {entry.criticalCount > 0 && (
+                                <Badge colorScheme="danger" size="sm">
+                                  {entry.criticalCount} critical
+                                </Badge>
+                              )}
+                              {entry.issueCount > 0 ? (
+                                <Badge colorScheme="neutral" size="sm">
+                                  {entry.issueCount} issues
+                                </Badge>
+                              ) : (
+                                <Badge colorScheme="success" size="sm">
+                                  no issues
+                                </Badge>
+                              )}
                             </span>
-                          )}
-                          {entry && entry.issueCount > 0 && (
-                            <span>{entry.issueCount} issues</span>
-                          )}
-                          {entry && entry.issueCount === 0 && (
-                            <span className="text-emerald-600">no issues</span>
-                          )}
-                        </div>
-                        <div className="mt-1 truncate text-[10px] text-slate-400">
-                          {page.path}
-                        </div>
-                      </div>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          </aside>
-        )}
+                          </span>
+                          <span className={cn("text-lg font-bold tabular-nums", band.text)}>{entry.score}</span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
+            </TabsContent>
+          </Tabs>
+        </aside>
 
-        <main className="flex-1 overflow-y-auto">
-          {!pagesLoading && !pagesError && pages.length === 0 && (
-            <NoPagesState siteName={selectedSiteName} language={selectedLanguage} />
+        {/* Report */}
+        <main className="min-h-0 flex-1 overflow-y-auto bg-body-bg">
+          {!pagesLoading && !pagesError && !tree && (
+            <div className="flex h-full items-center justify-center p-8">
+              <EmptyStates
+                variant="no-search-results"
+                title="No pages in this site"
+                description={`“${site?.displayName ?? siteName}” has no navigation pages in “${language}”. Publish pages in this language, or pick another site or language.`}
+                actions={null}
+              />
+            </div>
           )}
 
-          {pages.length > 0 && !selectedPage && !reportLoading && <SiteWelcomePanel />}
+          {tree && !selectedPage && (
+            <div className="flex h-full items-center justify-center p-8">
+              <EmptyStates
+                variant="nothing-created"
+                title="Select a page to analyze"
+                description="Pick a page from the tree, or analyze every page at once to see where the site stands."
+                actions={
+                  <Button size="sm" onClick={() => void runBatch()} disabled={batch.running || unanalyzed === 0}>
+                    Analyze all pages
+                  </Button>
+                }
+              />
+            </div>
+          )}
 
-          {reportLoading && <SiteReportSkeleton />}
+          {reportLoading && (
+            <div className="mx-auto flex max-w-6xl flex-col gap-6 px-8 py-8" aria-busy="true">
+              <div className="flex items-center gap-2 text-sm text-subtle-text">
+                <Spinner className="size-4" /> Analyzing {selectedPage?.name}…
+              </div>
+              <Skeleton className="h-40 rounded-lg" />
+              <div className="grid grid-cols-4 gap-3">
+                {Array.from({ length: 8 }).map((_, i) => (
+                  <Skeleton key={i} className="h-24 rounded-md" />
+                ))}
+              </div>
+            </div>
+          )}
 
-          {!reportLoading && reportError && (
-            <div className="mx-auto w-full max-w-5xl px-8 py-8">
-              <SiteErrorState
-                message={reportError}
-                onRetry={() => selectedPage && analyzePage(selectedPage)}
+          {!reportLoading && reportError && selectedPage && (
+            <div className="flex h-full items-center justify-center p-8">
+              <ErrorStates
+                variant="generic"
+                title={`Couldn't analyze “${selectedPage.name}”`}
+                description={reportError}
+                actions={
+                  <Button variant="outline" colorScheme="neutral" size="sm" onClick={() => void openPage(selectedPage)}>
+                    Retry
+                  </Button>
+                }
               />
             </div>
           )}
@@ -784,174 +585,104 @@ export default function SiteAnalysisView() {
           {!reportLoading && report && (
             <SiteReportView
               report={report}
-              siteAverage={siteStats.siteAverage}
+              siteAverage={stats.average}
               flatPages={flatPages}
               currentIndex={currentIndex}
               onPrev={goPrev}
               onNext={goNext}
-              onSelectPage={analyzePage}
+              onSelectPage={(p) => void openPage(p)}
               onOpenHelp={() => setHelpOpen(true)}
             />
           )}
         </main>
       </div>
 
-      <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} result={report?.result ?? null} />
+      <HelpDialog open={helpOpen} onOpenChange={setHelpOpen} result={report?.result ?? null} />
     </div>
+  );
+}
+
+interface Stats {
+  total: number;
+  analyzed: number;
+  average: number | null;
+  critical: number;
+  below60: number;
+  distribution: { good: number; needsWork: number; gaps: number; notReady: number };
+}
+
+function SummaryStrip({ stats }: { stats: Stats }) {
+  const band = readinessBand(stats.average);
+  const { good, needsWork, gaps, notReady } = stats.distribution;
+  const scoredTotal = good + needsWork + gaps + notReady;
+  const segments = [
+    { key: "good", label: "80+", title: "Good readiness", count: good, className: "bg-success" },
+    { key: "needs", label: "60–79", title: "Needs improvement", count: needsWork, className: "bg-warning" },
+    { key: "gaps", label: "35–59", title: "Significant gaps", count: gaps, className: "bg-orange-500" },
+    { key: "not", label: "<35", title: "Not answer-ready", count: notReady, className: "bg-danger" },
+  ];
+
+  return (
+    <section aria-label="Site summary" className="grid shrink-0 grid-cols-2 gap-3 border-b border-border-color px-6 py-4 lg:grid-cols-5">
+      <Metric label="Analyzed">
+        <span className="tabular-nums">
+          {stats.analyzed}
+          <span className="text-md font-medium text-subtle-text">/{stats.total}</span>
+        </span>
+        <Progress
+          value={stats.total ? Math.round((stats.analyzed / stats.total) * 100) : 0}
+          className="mt-2 h-1"
+        />
+      </Metric>
+      <Metric label="Site average">
+        <span className={cn("tabular-nums", stats.average !== null && band.text)}>
+          {stats.average ?? "—"}
+        </span>
+        <span className="block text-2xs font-medium text-subtle-text">
+          {stats.average !== null ? band.label : "Analyze pages to see"}
+        </span>
+      </Metric>
+      <Metric label="With critical errors">
+        <span className={cn("tabular-nums", stats.critical > 0 && "text-danger-fg")}>{stats.critical}</span>
+      </Metric>
+      <Metric label="Scoring below 60">
+        <span className={cn("tabular-nums", stats.below60 > 0 && "text-warning-fg")}>{stats.below60}</span>
+      </Metric>
+      <Metric label="Distribution" className="col-span-2 lg:col-span-1">
+        <div className="mt-1 flex h-2 overflow-hidden rounded-full bg-neutral-bg" aria-hidden>
+          {scoredTotal > 0 &&
+            segments.map((s) =>
+              s.count > 0 ? (
+                <div key={s.key} className={s.className} style={{ width: `${(s.count / scoredTotal) * 100}%` }} />
+              ) : null
+            )}
+        </div>
+        <ul className="mt-2 flex flex-wrap gap-x-3 gap-y-0.5 text-2xs font-normal text-subtle-text">
+          {segments.map((s) => (
+            <li key={s.key} className="flex items-center gap-1 whitespace-nowrap" title={s.title}>
+              <span className={cn("size-1.5 rounded-full", s.className)} />
+              {s.label} <span className="font-semibold tabular-nums text-body-text">{s.count}</span>
+            </li>
+          ))}
+        </ul>
+      </Metric>
+    </section>
   );
 }
 
 function Metric({
   label,
-  value,
-  sub,
-  valueClass = "text-slate-900",
+  children,
+  className,
 }: {
   label: string;
-  value: string;
-  sub?: string;
-  valueClass?: string;
+  children: React.ReactNode;
+  className?: string;
 }) {
   return (
-    <div className="flex flex-col">
-      <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-slate-500">
-        {label}
-      </span>
-      <div className="mt-0.5 flex items-baseline gap-1.5">
-        <span className={`text-[15px] font-bold leading-none ${valueClass}`}>
-          {value}
-        </span>
-        {sub && <span className="text-[10.5px] text-slate-400">{sub}</span>}
-      </div>
-    </div>
-  );
-}
-
-function Divider() {
-  return <span className="hidden h-6 w-px bg-slate-200 sm:inline-block" />;
-}
-
-function scoreTone(score: number | null) {
-  if (score === null) return "text-slate-400";
-  if (score >= 80) return "text-emerald-600";
-  if (score >= 60) return "text-amber-600";
-  if (score >= 35) return "text-orange-600";
-  return "text-red-600";
-}
-
-function NoPagesState({ siteName, language }: { siteName: string; language: string }) {
-  return (
-    <div className="flex h-full flex-col items-center justify-center py-24">
-      <div className="flex h-12 w-12 items-center justify-center rounded-full bg-slate-100">
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.75"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="h-5 w-5 text-slate-400"
-        >
-          <circle cx="11" cy="11" r="8" />
-          <path d="m21 21-4.35-4.35" />
-        </svg>
-      </div>
-      <h2 className="mt-4 text-[14px] font-semibold text-slate-900">
-        No pages in this site
-      </h2>
-      <p className="mt-1 max-w-md text-center text-[12px] leading-relaxed text-slate-500">
-        The site <strong className="text-slate-700">{siteName}</strong> in
-        language <strong className="text-slate-700">{language}</strong> does not
-        expose any navigation pages. Publish pages in this language, or switch
-        to a different site or language.
-      </p>
-    </div>
-  );
-}
-
-function buildPageTree(pages: NormalizedPage[]): NormalizedPage[] {
-  if (pages.length === 0) return [];
-  const sorted = [...pages].sort((a, b) => a.path.localeCompare(b.path));
-  const rootPath = sorted[0].path;
-  const root: NormalizedPage = {
-    itemId: sorted[0].itemId,
-    path: sorted[0].path,
-    name: sorted[0].name,
-    depth: 0,
-    children: [],
-  };
-  const lookup = new Map<string, NormalizedPage>();
-  lookup.set(root.path, root);
-  for (const page of sorted) {
-    if (page.path === rootPath) continue;
-    lookup.set(page.path, {
-      itemId: page.itemId,
-      path: page.path,
-      name: page.name,
-      depth: 0,
-      children: [],
-    });
-  }
-  for (const page of sorted) {
-    if (page.path === rootPath) continue;
-    const node = lookup.get(page.path);
-    if (!node) continue;
-    let parentPath = page.path;
-    let parent: NormalizedPage | undefined;
-    while (parentPath.includes("/")) {
-      parentPath = parentPath.substring(0, parentPath.lastIndexOf("/"));
-      const candidate = lookup.get(parentPath);
-      if (candidate && candidate.path !== page.path) {
-        parent = candidate;
-        break;
-      }
-    }
-    if (parent) {
-      node.depth = parent.depth + 1;
-      parent.children.push(node);
-    } else {
-      node.depth = 1;
-      root.children.push(node);
-    }
-  }
-  const sortChildren = (node: NormalizedPage) => {
-    node.children.sort((a, b) => a.name.localeCompare(b.name));
-    node.children.forEach(sortChildren);
-  };
-  sortChildren(root);
-  return [root];
-}
-
-function SiteReportSkeleton() {
-  return (
-    <div className="mx-auto w-full max-w-5xl space-y-6 px-8 py-8">
-      <div className="animate-pulse rounded-xl border border-slate-200 bg-white p-6">
-        <div className="h-6 w-40 rounded bg-slate-200" />
-        <div className="mt-2 h-3 w-64 rounded bg-slate-100" />
-        <div className="mt-6 flex gap-4">
-          <div className="h-3 w-32 rounded bg-slate-100" />
-          <div className="h-3 w-24 rounded bg-slate-100" />
-          <div className="h-3 w-40 rounded bg-slate-100" />
-        </div>
-      </div>
-      <div className="grid grid-cols-3 gap-4">
-        {[0, 1, 2].map((i) => (
-          <div key={i} className="animate-pulse rounded-xl border border-slate-200 bg-white p-4">
-            <div className="h-3 w-20 rounded bg-slate-100" />
-            <div className="mt-3 h-1.5 w-full rounded bg-slate-100" />
-            <div className="mt-3 h-3 w-full rounded bg-slate-100" />
-            <div className="mt-1 h-3 w-2/3 rounded bg-slate-100" />
-          </div>
-        ))}
-      </div>
-      <div className="grid grid-cols-4 gap-4">
-        {[0, 1, 2, 3].map((i) => (
-          <div key={i} className="animate-pulse rounded-xl border border-slate-200 bg-white p-4">
-            <div className="h-3 w-16 rounded bg-slate-100" />
-            <div className="mt-3 h-1.5 w-full rounded bg-slate-100" />
-          </div>
-        ))}
-      </div>
-    </div>
+    <Card style="flat" padding="sm" className={cn("gap-1 bg-body-bg", className)}>
+      <span className="text-3xs font-semibold uppercase tracking-wide text-subtle-text">{label}</span>
+      <div className="text-2xl font-bold leading-tight text-body-text">{children}</div>
+    </Card>
   );
 }

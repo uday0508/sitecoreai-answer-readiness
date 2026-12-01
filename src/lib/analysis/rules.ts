@@ -23,13 +23,13 @@ const MIN_WORDS_FOR_DENSITY = 100;
 const MIN_FACTUAL_MARKERS = 3;
 const MIN_HEADING_QUESTION_RATIO = 0.3;
 
-interface CategorySpec {
+export interface CategorySpec {
   category: AnalysisCategory;
   label: string;
   maxScore: number;
 }
 
-const CATEGORY_SPECS: CategorySpec[] = [
+export const CATEGORY_SPECS: readonly CategorySpec[] = [
   { category: "answer-structure", label: "Answer Structure", maxScore: 30 },
   { category: "passage-integrity", label: "Passage Integrity", maxScore: 22 },
   { category: "factual-density", label: "Factual Density", maxScore: 17 },

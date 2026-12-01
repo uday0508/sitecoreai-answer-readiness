@@ -1,749 +1,540 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import type { PagesContext } from "@sitecore-marketplace-sdk/client";
+import { mdiChevronDown, mdiHelpCircleOutline, mdiRefresh } from "@mdi/js";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Alert, AlertDescription } from "@/src/components/ui/alert";
+import { Badge } from "@/src/components/ui/badge";
+import { Button } from "@/src/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/src/components/ui/collapsible";
+import { EmptyStates } from "@/src/components/ui/empty-states";
+import { Skeleton } from "@/src/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/src/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/src/components/ui/tooltip";
+import { CategoryBreakdown } from "@/src/components/readiness/CategoryBreakdown";
+import { DiagnosticNotice } from "@/src/components/readiness/DiagnosticNotice";
+import { ExportMenu } from "@/src/components/readiness/ExportMenu";
+import { FindingItem } from "@/src/components/readiness/FindingItem";
+import { HelpDialog } from "@/src/components/readiness/HelpDialog";
+import { HostStates } from "@/src/components/readiness/HostStates";
+import { CATEGORY_HELP, byPriority, categoryTone, isActionable } from "@/src/components/readiness/meta";
+import { ScoreSummary } from "@/src/components/readiness/ScoreSummary";
+import { analyzeHtml } from "@/src/lib/analysis";
+import { Icon } from "@/src/lib/icon";
+import { fetchPageHtml, loadSitecoreContextId } from "@/src/lib/sitecore";
+import { cn } from "@/src/lib/utils";
 import { useMarketplaceClient } from "@/src/utils/hooks/useMarketplaceClient";
-import type {
-  AnalysisResult,
-  PageContext,
-  PageInfo,
-} from "@/src/types/analysis";
-import ScoreCard from "./ScoreCard";
-import CategoryCard from "./CategoryCard";
-import DiagnosticCard from "./DiagnosticCard";
-import PriorityCard from "./PriorityCard";
-import Banner from "./Banner";
-import CopyButton from "./CopyButton";
-import EmptyState from "./EmptyState";
-import HelpModal from "./HelpModal";
+import type { AnalysisCategory, AnalysisFinding, AnalysisResult, CategoryResult } from "@/src/types/analysis";
 
-interface QueryEnvelope<T> {
-  data?: T;
-  unsubscribe?: () => void;
+type FindingTab = "fix" | "info" | "pass";
+
+const TAB_FILTER: Record<FindingTab, (f: AnalysisFinding) => boolean> = {
+  fix: isActionable,
+  info: (f) => f.severity === "info",
+  pass: (f) => f.severity === "pass",
+};
+
+/** Wait for Page Builder to settle after a page switch before fetching HTML. */
+const SETTLE_MS = 500;
+
+interface CurrentPage {
+  id: string;
+  name: string;
+  path?: string;
+  language: string;
 }
 
-export type SeverityFilter = "all" | "error" | "warning" | "info" | "pass";
-
-const HEADER_SCROLL_OFFSET = 190;
-
-async function readPageHtml(
-  client: unknown,
-  pageId: string,
-  language: string | undefined,
-  sitecoreContextId: string
-): Promise<string | null> {
-  try {
-    const res = await (
-      client as {
-        query: (
-          name: string,
-          options: {
-            params: {
-              path: Record<string, unknown>;
-              query: Record<string, unknown>;
-            };
-          }
-        ) => Promise<unknown>;
-      }
-    ).query("xmc.agent.pagesGetPageHtml", {
-      params: {
-        path: { pageId },
-        query: { sitecoreContextId, language },
-      },
-    });
-    return extractHtml(res);
-  } catch {
-    return null;
-  }
-}
-
-function extractHtml(raw: unknown, depth = 0): string | null {
-  if (depth > 6) return null;
-  if (typeof raw === "string" && raw.length > 0) return raw;
-  if (!raw || typeof raw !== "object") return null;
-  const obj = raw as Record<string, unknown>;
-  for (const key of ["html", "content", "body"]) {
-    if (typeof obj[key] === "string" && (obj[key] as string).length > 0) {
-      return obj[key] as string;
-    }
-  }
-  for (const value of Object.values(obj)) {
-    if (value && typeof value === "object") {
-      const found = extractHtml(value, depth + 1);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
-function buildReport(result: AnalysisResult, page: PageInfo | null): string {
-  const lines: string[] = [];
-  lines.push("SitecoreAI Answer Readiness");
-  lines.push("");
-  if (page) {
-    lines.push(`Page: ${page.displayName ?? page.name ?? "Untitled"}`);
-    if (page.path) lines.push(`Path: ${page.path}`);
-    lines.push("");
-  }
-  lines.push(
-    result.mode === "scored" && result.score !== null
-      ? `Score: ${result.score}/100`
-      : "Status: Not enough content to score"
-  );
-  lines.push("");
-  if (result.mode === "diagnostic") {
-    lines.push("Missing signals:");
-    for (const d of result.diagnostics) lines.push(`  - ${d}`);
-    lines.push("");
-  }
-  for (const cat of result.categories) {
-    lines.push(`${cat.label}: ${cat.score}/${cat.maxScore}`);
-    const actionable = cat.findings.filter((f) => f.severity !== "pass");
-    for (const f of actionable) {
-      lines.push(`  [${f.severity.toUpperCase()}] ${f.title}`);
-      lines.push(`    ${f.description}`);
-      lines.push(`    Fix: ${f.recommendation}`);
-    }
-    lines.push("");
-  }
-  lines.push(`Analyzed: ${new Date(result.analyzedAt).toLocaleString()}`);
-  return lines.join("\n");
-}
-
-function buildSummaryReport(
-  result: AnalysisResult,
-  page: PageInfo | null
-): string {
-  const lines: string[] = [];
-  lines.push(
-    `Answer Readiness — ${page?.displayName ?? page?.name ?? "Untitled"}`
-  );
-  lines.push(
-    result.mode === "scored" && result.score !== null
-      ? `Score: ${result.score}/100`
-      : "Status: Not enough content to score"
-  );
-  const top = result.findings
-    .filter((f) => f.severity === "error" || f.severity === "warning")
-    .sort((a, b) => b.scoreImpact - a.scoreImpact)
-    .slice(0, 5);
-  if (top.length > 0) {
-    lines.push("");
-    lines.push("Top fixes:");
-    top.forEach((f, i) => {
-      lines.push(`${i + 1}. ${f.title}`);
-      lines.push(`   ${f.recommendation}`);
-    });
-  }
-  return lines.join("\n");
-}
-
-function buildChecklist(result: AnalysisResult): string {
-  const lines: string[] = ["# Answer Readiness Fixes", ""];
-  for (const cat of result.categories) {
-    const actionable = cat.findings.filter(
-      (f) => f.severity === "error" || f.severity === "warning"
-    );
-    if (actionable.length === 0) continue;
-    lines.push(`## ${cat.label}`);
-    for (const f of actionable) {
-      lines.push(`- [ ] ${f.title}`);
-      lines.push(`      ${f.recommendation}`);
-      if (f.suggestion) {
-        lines.push(
-          `      Replace: "${f.suggestion.from}" → "${f.suggestion.to}"`
-        );
-      }
-    }
-    lines.push("");
-  }
-  return lines.join("\n");
+function toCurrentPage(ctx: PagesContext | undefined): CurrentPage | null {
+  const info = ctx?.pageInfo;
+  const id = info?.id;
+  if (!id) return null;
+  return {
+    id,
+    name: info.displayName || info.name || "Untitled page",
+    path: info.path,
+    // Agent API requires a language; fall back to the site default.
+    language: info.language || ctx?.siteInfo?.language || "en",
+  };
 }
 
 export default function AnswerReadinessPanel() {
-  const { client, error: clientError, isInitialized } = useMarketplaceClient();
-  const [page, setPage] = useState<PageInfo | null>(null);
-  const [sitecoreContextId, setSitecoreContextId] = useState<string | null>(
-    null
-  );
+  const { client, status, error: clientError, retry } = useMarketplaceClient();
+
+  const [page, setPage] = useState<CurrentPage | null>(null);
+  const [contextError, setContextError] = useState<string | null>(null);
   const [result, setResult] = useState<AnalysisResult | null>(null);
-  const [resultPageId, setResultPageId] = useState<string | null>(null);
+  const [resultKey, setResultKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  const [editCount, setEditCount] = useState(0);
+  const [edited, setEdited] = useState(false);
   const [previousScore, setPreviousScore] = useState<number | null>(null);
-  const [expandedCategory, setExpandedCategory] = useState<string | null>(null);
+  const [tab, setTab] = useState<FindingTab>("fix");
+  const [openCategories, setOpenCategories] = useState<Set<AnalysisCategory>>(new Set());
   const [helpOpen, setHelpOpen] = useState(false);
-  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
+  const [contextReady, setContextReady] = useState(false);
 
-  const activePageIdRef = useRef<string | null>(null);
-  const analyzeAbortRef = useRef<AbortController | null>(null);
+  const contextIdRef = useRef<string | null>(null);
+  const pageRef = useRef<CurrentPage | null>(null);
+  const requestRef = useRef(0);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const resultPageIdRef = useRef<string | null>(null);
-  const analyzeRef = useRef<() => Promise<void>>(async () => {});
-  const pageRef = useRef<PageInfo | null>(null);
-  const sitecoreContextIdRef = useRef<string | null>(null);
-  const lastScoreByPageRef = useRef<Map<string, number>>(new Map());
+  const lastScoreRef = useRef(new Map<string, number>());
+  const categoryRefs = useRef(new Map<AnalysisCategory, HTMLElement>());
 
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const categoryRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const pageKey = page ? `${page.id}:${page.language}` : null;
+  const isCurrent = result !== null && resultKey === pageKey;
 
-  useEffect(() => {
-    pageRef.current = page;
-  }, [page]);
-  useEffect(() => {
-    resultPageIdRef.current = resultPageId;
-  }, [resultPageId]);
-  useEffect(() => {
-    sitecoreContextIdRef.current = sitecoreContextId;
-  }, [sitecoreContextId]);
+  const analyze = useCallback(async () => {
+    const current = pageRef.current;
+    const contextId = contextIdRef.current;
+    if (!client || !current || !contextId) return;
 
-  const scrollToCategory = useCallback((categoryKey: string) => {
-    const container = scrollContainerRef.current;
-    const target = categoryRefs.current.get(categoryKey);
-    if (!container || !target) return;
-    const containerTop = container.getBoundingClientRect().top;
-    const targetTop = target.getBoundingClientRect().top;
-    const offset =
-      targetTop - containerTop + container.scrollTop - HEADER_SCROLL_OFFSET;
-    container.scrollTo({ top: Math.max(0, offset), behavior: "smooth" });
-  }, []);
+    const requestId = ++requestRef.current;
+    const key = `${current.id}:${current.language}`;
+    setLoading(true);
+    setMessage(null);
 
-  const scrollToTop = useCallback(() => {
-    const container = scrollContainerRef.current;
-    if (!container) return;
-    container.scrollTo({ top: 0, behavior: "smooth" });
-  }, []);
-
-  const registerCategoryRef = useCallback(
-    (category: string, el: HTMLElement | null) => {
-      if (el) categoryRefs.current.set(category, el);
-      else categoryRefs.current.delete(category);
-    },
-    []
-  );
-
-  const handlePriorityClick = useCallback(
-    (category: string) => {
-      if (severityFilter === "pass") setSeverityFilter("all");
-      setExpandedCategory(category);
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          scrollToCategory(category);
-        });
+    try {
+      const html = await fetchPageHtml(client, {
+        pageId: current.id,
+        language: current.language,
+        sitecoreContextId: contextId,
       });
-    },
-    [severityFilter, scrollToCategory]
-  );
+      if (requestId !== requestRef.current) return;
 
-  const handleSeverityFilterChange = useCallback(
-    (filter: SeverityFilter) => {
-      setSeverityFilter(filter);
-      setExpandedCategory(null);
-      requestAnimationFrame(() => scrollToTop());
-    },
-    [scrollToTop]
-  );
+      const next = analyzeHtml(html, { pageId: current.id, language: current.language });
+      setPreviousScore(lastScoreRef.current.get(key) ?? null);
+      if (next.score !== null) lastScoreRef.current.set(key, next.score);
 
+      setResult(next);
+      setResultKey(key);
+      setEdited(false);
+      setOpenCategories(
+        new Set(next.categories.filter((c) => c.findings.some(isActionable)).map((c) => c.category))
+      );
+    } catch (e) {
+      if (requestId !== requestRef.current) return;
+      setMessage(e instanceof Error ? e.message : "Analysis failed.");
+    } finally {
+      if (requestId === requestRef.current) setLoading(false);
+    }
+  }, [client]);
+
+  // Subscribe to Page Builder context and content-change events.
   useEffect(() => {
-    if (!isInitialized || !client) return;
+    if (!client) return;
     let cancelled = false;
+    const requests = requestRef;
     let unsubscribeContext: (() => void) | undefined;
-    let unsubscribeFields: (() => void) | undefined;
+    const unsubscribers: Array<() => void> = [];
 
-    const handlePageContext = (raw: unknown) => {
-      const ctx = raw as PageContext | undefined;
-      const pageInfo = ctx?.pageInfo ?? null;
-      if (!pageInfo) return;
+    const handleContext = (ctx: PagesContext | undefined) => {
+      const next = toCurrentPage(ctx);
+      if (!next || cancelled) return;
+      const prev = pageRef.current;
+      pageRef.current = next;
+      setPage(next);
+      if (prev && prev.id === next.id && prev.language === next.language) return;
 
-      const nextId = pageInfo.id ?? pageInfo.itemId ?? null;
-      if (!nextId) return;
-
-      setPage(pageInfo);
-
-      if (activePageIdRef.current !== nextId) {
-        analyzeAbortRef.current?.abort();
-        if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
-
-        setResult(null);
-        setResultPageId(null);
-        setMessage(null);
-        setLoading(false);
-        setEditCount(0);
-        setPreviousScore(null);
-        setExpandedCategory(null);
-        setSeverityFilter("all");
-
-        activePageIdRef.current = nextId;
-
-        settleTimerRef.current = setTimeout(() => {
-          if (cancelled) return;
-          if (activePageIdRef.current !== nextId) return;
-          void analyzeRef.current();
-        }, 500);
-      }
+      // Page or language switched: drop the old result and re-analyze once settled.
+      requestRef.current++;
+      setResult(null);
+      setResultKey(null);
+      setMessage(null);
+      setLoading(false);
+      setEdited(false);
+      setTab("fix");
+      if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = setTimeout(() => void analyze(), SETTLE_MS);
     };
 
-    const initialize = async () => {
+    const markEdited = () => {
+      if (!cancelled && pageRef.current) setEdited(true);
+    };
+
+    (async () => {
       try {
-        const appRes = await client.query("application.context");
+        contextIdRef.current = await loadSitecoreContextId(client);
         if (cancelled) return;
-        const appData = (appRes as { data?: unknown }).data ?? appRes;
-        const access = (
-          appData as {
-            resourceAccess?: Array<{ context?: { live?: string } }>;
-          }
-        ).resourceAccess;
-        const ctxId = access?.[0]?.context?.live;
-        if (ctxId) setSitecoreContextId(ctxId);
-
-        const response = await client.query("pages.context", {
+        setContextReady(true);
+        const res = await client.query("pages.context", {
           subscribe: true,
-          onSuccess: (context) => {
-            if (!cancelled) handlePageContext(context);
-          },
+          onSuccess: handleContext,
         });
-        const envelope = response as unknown as QueryEnvelope<PageContext>;
-        unsubscribeContext = envelope.unsubscribe ?? undefined;
+        unsubscribeContext = res.unsubscribe;
+        handleContext(res.data);
 
-        if (envelope.data && activePageIdRef.current === null) {
-          handlePageContext(envelope.data);
-        }
-
-        const fieldsSub = client.subscribe("pages.content.fieldsUpdated", {
-          onData: () => {
-            if (cancelled) return;
-            if (
-              resultPageIdRef.current &&
-              activePageIdRef.current === resultPageIdRef.current
-            ) {
-              setEditCount((c) => c + 1);
-            }
-          },
-          onError: (err) => console.error("Fields subscription error:", err),
-        });
-        unsubscribeFields =
-          typeof fieldsSub === "function" ? fieldsSub : undefined;
+        unsubscribers.push(
+          client.subscribe("pages.content.fieldsUpdated", { onData: markEdited }),
+          client.subscribe("pages.content.layoutUpdated", { onData: markEdited })
+        );
       } catch (e) {
-        if (!cancelled) {
-          setMessage(e instanceof Error ? e.message : "Context load failed.");
-        }
+        if (!cancelled) setContextError(e instanceof Error ? e.message : "Could not read the page context.");
       }
-    };
-
-    void initialize();
+    })();
 
     return () => {
       cancelled = true;
       if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
       unsubscribeContext?.();
-      unsubscribeFields?.();
-      analyzeAbortRef.current?.abort();
-      analyzeAbortRef.current = null;
+      unsubscribers.forEach((u) => u());
+      requests.current++;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, isInitialized]);
+  }, [client, analyze]);
 
-  const analyze = useCallback(async () => {
-    const currentPage = pageRef.current;
-    const pageId = currentPage?.id ?? currentPage?.itemId;
-    const ctxId = sitecoreContextIdRef.current;
-    if (!client || !pageId || !ctxId) return;
-
-    analyzeAbortRef.current?.abort();
-    const controller = new AbortController();
-    analyzeAbortRef.current = controller;
-
-    const analyzedId = pageId;
-    setLoading(true);
-    setMessage(null);
-    setEditCount(0);
-
-    try {
-      const html = await readPageHtml(
-        client,
-        analyzedId,
-        currentPage?.language,
-        ctxId
-      );
-      if (controller.signal.aborted) return;
-      if (activePageIdRef.current !== analyzedId) return;
-
-      if (!html) {
-        setMessage(
-          "The page HTML could not be retrieved from the published HTML endpoint."
-        );
-        return;
-      }
-
-      const res = await fetch("/api/analyze", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          html,
-          pageId: analyzedId,
-          language: currentPage?.language,
-        }),
-        signal: controller.signal,
-      });
-
-      if (!res.ok)
-        throw new Error("The analysis service could not process the page.");
-      const next = (await res.json()) as AnalysisResult;
-
-      if (controller.signal.aborted) return;
-      if (activePageIdRef.current !== analyzedId) return;
-
-      const prior = lastScoreByPageRef.current.get(analyzedId) ?? null;
-      setPreviousScore(prior);
-      if (next.mode === "scored" && next.score !== null) {
-        lastScoreByPageRef.current.set(analyzedId, next.score);
-      }
-
-      setResult(next);
-      setResultPageId(analyzedId);
-    } catch (e) {
-      if (controller.signal.aborted) return;
-      if (activePageIdRef.current !== analyzedId) return;
-      setMessage(e instanceof Error ? e.message : "Analysis failed.");
-    } finally {
-      if (!controller.signal.aborted) setLoading(false);
-    }
-  }, [client]);
-
-  useEffect(() => {
-    analyzeRef.current = analyze;
-  }, [analyze]);
-
+  // "R" re-runs the analysis.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key !== "r" && e.key !== "R") return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key.toLowerCase() !== "r" || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA"))
-        return;
+      if (target?.closest("input, textarea, select, [contenteditable=true], [role=dialog]")) return;
       if (loading) return;
       e.preventDefault();
-      void analyzeRef.current();
+      void analyze();
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [loading]);
+  }, [loading, analyze]);
 
-  if (clientError) {
-    return (
-      <div className="min-h-full bg-slate-50 p-4">
-        <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800">
-          Marketplace SDK initialization failed: {clientError.message}
-        </div>
-      </div>
-    );
-  }
-
-  const pageId = page?.id ?? page?.itemId;
-  const resultsAreCurrent =
-    result !== null && resultPageId !== null && resultPageId === pageId;
-  const canAnalyze = Boolean(
-    isInitialized && client && pageId && sitecoreContextId && !loading
+  const jumpToCategory = useCallback(
+    (category: AnalysisCategory) => {
+      if (!result) return;
+      const cat = result.categories.find((c) => c.category === category);
+      const firstTab: FindingTab =
+        cat?.findings.some(isActionable) ? "fix" : cat?.findings.some((f) => f.severity === "info") ? "info" : "pass";
+      setTab(firstTab);
+      setOpenCategories((prev) => new Set(prev).add(category));
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() =>
+          categoryRefs.current.get(category)?.scrollIntoView({ behavior: "smooth", block: "start" })
+        )
+      );
+    },
+    [result]
   );
 
-  const counts = result
-    ? {
-        all: result.findings.length,
-        errors: result.findings.filter((f) => f.severity === "error").length,
-        warnings: result.findings.filter((f) => f.severity === "warning").length,
-        infos: result.findings.filter((f) => f.severity === "info").length,
-        passes: result.findings.filter((f) => f.severity === "pass").length,
-      }
-    : { all: 0, errors: 0, warnings: 0, infos: 0, passes: 0 };
+  const counts = useMemo(() => {
+    const f = result?.findings ?? [];
+    return {
+      fix: f.filter(TAB_FILTER.fix).length,
+      info: f.filter(TAB_FILTER.info).length,
+      pass: f.filter(TAB_FILTER.pass).length,
+    };
+  }, [result]);
 
-  const priorityFilter: "all" | "error" | "warning" =
-    severityFilter === "error"
-      ? "error"
-      : severityFilter === "warning"
-      ? "warning"
-      : "all";
+  if (status !== "ready") {
+    return <HostStates status={status} error={clientError} onRetry={retry} surface="Page Builder context panel" />;
+  }
 
-  const showPriorityCard =
-    resultsAreCurrent && result.mode === "scored" && severityFilter !== "pass";
-
-  const visibleCategories = result ? result.categories : [];
+  const canAnalyze = Boolean(page && contextReady && !loading);
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-slate-50">
-      <header className="z-20 shrink-0 border-b border-slate-200 bg-white">
-        <div className="flex items-center justify-between gap-3 px-3.5 pt-3 pb-2">
-          <span className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[10px] font-medium text-slate-600">
-            AEO / GEO
-          </span>
-
-          <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setHelpOpen(true)}
-              title="How this score is calculated"
-              aria-label="How this score is calculated"
-              className="flex h-7 w-7 items-center justify-center rounded-full border border-slate-200 bg-white text-[11px] font-semibold text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900"
-            >
-              ?
-            </button>
-            <button
-              type="button"
-              onClick={() => void analyzeRef.current()}
-              disabled={!canAnalyze}
-              title="Re-analyze page (R)"
-              aria-label="Re-analyze"
-              className="flex h-7 w-7 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {loading ? (
-                <span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-300 border-t-slate-700" />
-              ) : (
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  className="h-3.5 w-3.5"
-                >
-                  <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
-                  <path d="M21 3v5h-5" />
-                  <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
-                  <path d="M3 21v-5h5" />
-                </svg>
-              )}
-            </button>
-            {resultsAreCurrent && (
-              <CopyButton
-                iconOnly
-                summary={buildSummaryReport(result, page)}
-                checklist={buildChecklist(result)}
-                full={buildReport(result, page)}
-              />
-            )}
+    <div className="flex h-screen min-h-0 flex-col bg-body-bg">
+      {/* Header */}
+      <header className="z-10 flex shrink-0 items-start gap-2 border-b border-border-color px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="text-3xs font-semibold uppercase tracking-wider text-subtle-text">
+              Answer readiness
+            </span>
+            <Badge colorScheme="primary" size="sm">
+              AEO / GEO
+            </Badge>
           </div>
+          <h1 className="mt-0.5 truncate text-md font-semibold text-body-text" title={page?.name}>
+            {page?.name ?? "No page selected"}
+          </h1>
+          {page?.path && (
+            <p className="truncate text-2xs text-subtle-text" title={page.path}>
+              {page.path} · {page.language}
+            </p>
+          )}
         </div>
-
-        {page && (
-          <div className="border-t border-slate-100 px-3.5 py-2">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[9.5px] font-semibold uppercase tracking-[0.08em] text-slate-500">
-                Current page
-              </span>
-              {resultsAreCurrent && (
-                <span
-                  className="text-[9px] font-medium text-slate-400"
-                  title={new Date(result.analyzedAt).toLocaleString()}
-                >
-                  · published HTML
-                </span>
-              )}
-            </div>
-            <div className="mt-0.5 flex items-center justify-between gap-2">
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-[12px] font-semibold text-slate-900">
-                  {page.displayName ?? page.name ?? "Untitled page"}
-                </div>
-                {page.path && (
-                  <div className="truncate text-[9.5px] text-slate-500">
-                    {page.path}
-                  </div>
-                )}
-              </div>
-              <span
-                className="hidden shrink-0 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[9px] text-slate-500 sm:inline-block"
-                title="Press R to re-analyze"
+        <div className="flex shrink-0 items-center gap-1">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                colorScheme="neutral"
+                size="icon-sm"
+                onClick={() => setHelpOpen(true)}
+                aria-label="How this score is calculated"
               >
-                R
-              </span>
-            </div>
-          </div>
-        )}
-
-        {resultsAreCurrent && result.mode === "scored" && (
-          <div className="border-t border-slate-100 px-3.5 py-3">
-            <ScoreCard result={result} previousScore={previousScore} />
-          </div>
-        )}
-
-        {resultsAreCurrent && result.mode === "scored" && (
-          <div className="grid grid-cols-5 gap-0.5 border-t border-slate-100 bg-slate-50/60 px-2.5 py-1.5">
-            {[
-              {
-                key: "all" as const,
-                label: "All",
-                count: counts.all,
-                title: "Every finding on this page",
-              },
-              {
-                key: "error" as const,
-                label: "Errors",
-                count: counts.errors,
-                title: "Error-level findings",
-              },
-              {
-                key: "warning" as const,
-                label: "Warnings",
-                count: counts.warnings,
-                title: "Warning-level findings",
-              },
-              {
-                key: "info" as const,
-                label: "Info",
-                count: counts.infos,
-                title: "Informational findings",
-              },
-              {
-                key: "pass" as const,
-                label: "Passed",
-                count: counts.passes,
-                title: "Passed checks",
-              },
-            ].map((chip) => (
-              <button
-                key={chip.key}
-                type="button"
-                onClick={() => handleSeverityFilterChange(chip.key)}
-                title={chip.title}
-                className={`flex items-center justify-center gap-1 rounded-md px-1 py-1 text-[9px] font-semibold transition-colors ${
-                  severityFilter === chip.key
-                    ? "bg-white text-slate-900 shadow-sm ring-1 ring-inset ring-slate-200"
-                    : "text-slate-500 hover:text-slate-700"
-                }`}
+                <Icon path={mdiHelpCircleOutline} className="size-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>How the score works</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="outline"
+                colorScheme="neutral"
+                size="icon-sm"
+                onClick={() => void analyze()}
+                disabled={!canAnalyze}
+                aria-label="Re-analyze page"
               >
-                <span className="truncate">{chip.label}</span>
-                <span
-                  className={`rounded-full px-1 text-[8px] font-bold ${
-                    chip.key === "error"
-                      ? "bg-red-100 text-red-700"
-                      : chip.key === "warning"
-                      ? "bg-amber-100 text-amber-700"
-                      : chip.key === "info"
-                      ? "bg-slate-200 text-slate-700"
-                      : chip.key === "pass"
-                      ? "bg-emerald-100 text-emerald-700"
-                      : "bg-slate-200 text-slate-700"
-                  }`}
-                >
-                  {chip.count}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
+                <Icon path={mdiRefresh} className={cn("size-4", loading && "animate-spin")} />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Re-analyze (R)</TooltipContent>
+          </Tooltip>
+          {isCurrent && page && (
+            <ExportMenu
+              result={result}
+              subject={{ name: page.name, path: page.path, language: page.language }}
+            />
+          )}
+        </div>
       </header>
 
-      <div
-        ref={scrollContainerRef}
-        className="flex-1 overflow-y-auto"
-        style={{ minHeight: 0 }}
-      >
-        <div className="flex flex-col gap-3 px-3.5 py-3.5">
-          {!page && !loading && <EmptyState />}
-
-          {loading && !resultsAreCurrent && (
-            <section className="rounded-xl border border-slate-200 bg-white p-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-              <div className="flex items-center gap-2">
-                <span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-300 border-t-slate-700" />
-                <span className="text-[11px] font-medium text-slate-600">
-                  Analyzing page…
-                </span>
-              </div>
-            </section>
+      <main className="min-h-0 flex-1 overflow-y-auto">
+        <div className="flex flex-col gap-4 p-4">
+          {contextError && (
+            <Alert variant="danger">
+              <AlertDescription>{contextError}</AlertDescription>
+            </Alert>
           )}
+
+          {!page && !contextError && (
+            <EmptyStates
+              variant="no-search-results"
+              title="Waiting for Page Builder"
+              description="Open a page in Page Builder to analyze its answer readiness."
+              actions={null}
+            />
+          )}
+
+          {page && loading && !isCurrent && <PanelSkeleton />}
 
           {message && (
-            <Banner
-              variant="error"
-              message={message}
-              onRetry={() => void analyzeRef.current()}
-            />
+            <Alert variant="danger">
+              <AlertDescription className="flex flex-col items-start gap-2">
+                <span>{message}</span>
+                <Button variant="outline" colorScheme="neutral" size="xs" onClick={() => void analyze()}>
+                  Retry
+                </Button>
+              </AlertDescription>
+            </Alert>
           )}
 
-          {resultsAreCurrent && result.mode === "diagnostic" && (
-            <DiagnosticCard
-              result={result}
-              onReanalyze={() => void analyzeRef.current()}
-              loading={loading}
-            />
+          {isCurrent && edited && (
+            <Alert variant="primary">
+              <AlertDescription className="flex items-center justify-between gap-2">
+                <span>Page edited since this analysis. Results reflect the last saved HTML.</span>
+                <Button variant="outline" colorScheme="primary" size="xs" onClick={() => void analyze()}>
+                  Re-run
+                </Button>
+              </AlertDescription>
+            </Alert>
           )}
 
-          {resultsAreCurrent && result.mode === "scored" && (
+          {isCurrent && result.mode === "diagnostic" && (
+            <DiagnosticNotice result={result} onReanalyze={() => void analyze()} loading={loading} />
+          )}
+
+          {isCurrent && result.mode === "scored" && (
             <>
-              {editCount > 0 && (
-                <Banner
-                  variant="stale"
-                  analyzedAt={result.analyzedAt}
-                  edited={editCount > 0}
-                  onRetry={() => void analyzeRef.current()}
-                />
-              )}
+              <section aria-label="Score" className="flex flex-col gap-3">
+                <ScoreSummary result={result} previousScore={previousScore} />
+                <CategoryBreakdown categories={result.categories} onSelect={jumpToCategory} />
+              </section>
 
-              {severityFilter === "error" && counts.errors === 0 && (
-                <div className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-[11px] leading-relaxed text-slate-600">
-                  No error-level findings on this page. Switch to{" "}
-                  <strong>Warnings</strong> or <strong>All</strong> to see what
-                  is available.
-                </div>
-              )}
+              <Tabs value={tab} onValueChange={(v) => setTab(v as FindingTab)} className="gap-3">
+                <TabsList variant="soft-rounded" className="w-full justify-start">
+                  <TabsTrigger value="fix" variant="soft-rounded" className="h-8 px-3 text-sm">
+                    To fix <TabCount n={counts.fix} tone={counts.fix ? "warning" : "neutral"} />
+                  </TabsTrigger>
+                  <TabsTrigger value="info" variant="soft-rounded" className="h-8 px-3 text-sm">
+                    Info <TabCount n={counts.info} />
+                  </TabsTrigger>
+                  <TabsTrigger value="pass" variant="soft-rounded" className="h-8 px-3 text-sm">
+                    Passed <TabCount n={counts.pass} tone="success" />
+                  </TabsTrigger>
+                </TabsList>
 
-              {severityFilter === "warning" && counts.warnings === 0 && (
-                <div className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-[11px] leading-relaxed text-slate-600">
-                  No warning-level findings on this page.
-                </div>
-              )}
+                {(Object.keys(TAB_FILTER) as FindingTab[]).map((key) => (
+                  <TabsContent key={key} value={key} className="flex flex-col gap-3">
+                    {key === "fix" && <TopFixes result={result} onSelect={jumpToCategory} />}
+                    <CategorySections
+                      categories={result.categories}
+                      filter={TAB_FILTER[key]}
+                      open={openCategories}
+                      onOpenChange={(cat, isOpen) =>
+                        setOpenCategories((prev) => {
+                          const next = new Set(prev);
+                          if (isOpen) next.add(cat);
+                          else next.delete(cat);
+                          return next;
+                        })
+                      }
+                      registerRef={(cat, el) => {
+                        if (el) categoryRefs.current.set(cat, el);
+                        else categoryRefs.current.delete(cat);
+                      }}
+                      emptyLabel={
+                        key === "fix"
+                          ? "Nothing to fix — every check passed or is informational."
+                          : key === "info"
+                            ? "No informational findings."
+                            : "No checks passed yet."
+                      }
+                    />
+                  </TabsContent>
+                ))}
+              </Tabs>
 
-              {severityFilter === "info" && counts.infos === 0 && (
-                <div className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-[11px] leading-relaxed text-slate-600">
-                  No informational findings on this page.
-                </div>
-              )}
-
-              {severityFilter === "pass" && counts.passes === 0 && (
-                <div className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-[11px] leading-relaxed text-slate-600">
-                  No passed checks on this page.
-                </div>
-              )}
-
-              {showPriorityCard && (
-                <PriorityCard
-                  result={result}
-                  onExpandCategory={handlePriorityClick}
-                  severityFilter={priorityFilter}
-                />
-              )}
-
-              {visibleCategories.map((category) => (
-                <div
-                  key={category.category}
-                  ref={(el) => registerCategoryRef(category.category, el)}
-                  data-category={category.category}
-                >
-                  <CategoryCard
-                    category={category}
-                    forceExpanded={expandedCategory === category.category}
-                    severityFilter={severityFilter}
-                  />
-                </div>
-              ))}
-
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-[9.5px] leading-relaxed text-slate-400">
-                  {result.source.wordCount} words ·{" "}
-                  {result.source.headingCount} headings ·{" "}
-                  {result.source.paragraphCount} paragraphs
-                </p>
-              </div>
+              <p className="text-3xs text-subtle-text">
+                Analyzed {new Date(result.analyzedAt).toLocaleTimeString()} from rendered HTML.
+              </p>
             </>
           )}
         </div>
-      </div>
+      </main>
 
-      <HelpModal
-        open={helpOpen}
-        onClose={() => setHelpOpen(false)}
-        result={result}
-      />
+      <HelpDialog open={helpOpen} onOpenChange={setHelpOpen} result={isCurrent ? result : null} />
+    </div>
+  );
+}
+
+function TabCount({ n, tone = "neutral" }: { n: number; tone?: "neutral" | "warning" | "success" }) {
+  return (
+    <Badge colorScheme={tone} size="sm" className="ml-1 min-w-5 justify-center tabular-nums">
+      {n}
+    </Badge>
+  );
+}
+
+function TopFixes({
+  result,
+  onSelect,
+}: {
+  result: AnalysisResult;
+  onSelect: (category: AnalysisCategory) => void;
+}) {
+  const all = result.findings.filter(isActionable).sort(byPriority);
+  const top = all.slice(0, 3);
+  if (top.length === 0) return null;
+
+  return (
+    <section className="rounded-md border border-border-color p-3">
+      <div className="flex items-center justify-between">
+        <h2 className="text-2xs font-semibold uppercase tracking-wide text-subtle-text">Fix these first</h2>
+        <span className="text-3xs text-subtle-text">
+          {top.length} of {all.length}
+        </span>
+      </div>
+      <ol className="mt-2 flex flex-col gap-1">
+        {top.map((f, i) => (
+          <li key={f.id}>
+            <button
+              type="button"
+              onClick={() => onSelect(f.category)}
+              className="flex w-full items-start gap-2 rounded-sm p-1.5 text-left hover:bg-neutral-bg focus-visible:outline-2 focus-visible:outline-ring"
+            >
+              <span
+                className={cn(
+                  "mt-px flex size-4 shrink-0 items-center justify-center rounded-full text-3xs font-bold",
+                  f.severity === "error" ? "bg-danger-bg text-danger-fg" : "bg-warning-bg text-warning-fg"
+                )}
+              >
+                {i + 1}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-xs font-semibold text-body-text">{f.title}</span>
+                <span className="mt-0.5 line-clamp-2 block text-2xs text-subtle-text">{f.recommendation}</span>
+              </span>
+              <Badge colorScheme="neutral" size="sm" className="shrink-0">
+                +{f.scoreImpact}
+              </Badge>
+            </button>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+function CategorySections({
+  categories,
+  filter,
+  open,
+  onOpenChange,
+  registerRef,
+  emptyLabel,
+}: {
+  categories: CategoryResult[];
+  filter: (f: AnalysisFinding) => boolean;
+  open: Set<AnalysisCategory>;
+  onOpenChange: (category: AnalysisCategory, open: boolean) => void;
+  registerRef: (category: AnalysisCategory, el: HTMLElement | null) => void;
+  emptyLabel: string;
+}) {
+  const visible = categories
+    .map((cat) => ({ cat, findings: cat.findings.filter(filter).sort(byPriority) }))
+    .filter(({ findings }) => findings.length > 0);
+
+  if (visible.length === 0) {
+    return <p className="rounded-md bg-subtle-bg px-3 py-4 text-center text-xs text-subtle-text">{emptyLabel}</p>;
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      {visible.map(({ cat, findings }) => {
+        const evaluated = cat.status === "evaluated";
+        const tone = categoryTone(cat.score, cat.maxScore, evaluated);
+        const isOpen = open.has(cat.category);
+        return (
+          <Collapsible
+            key={cat.category}
+            open={isOpen}
+            onOpenChange={(o) => onOpenChange(cat.category, o)}
+            ref={(el: HTMLDivElement | null) => registerRef(cat.category, el)}
+            className="scroll-mt-2 rounded-md border border-border-color"
+          >
+            <CollapsibleTrigger className="flex w-full items-center gap-2 rounded-md px-3 py-2.5 text-left hover:bg-neutral-bg focus-visible:outline-2 focus-visible:outline-ring">
+              <span className="min-w-0 flex-1 truncate text-xs font-semibold text-body-text">{cat.label}</span>
+              <span className="text-3xs text-subtle-text">{findings.length}</span>
+              <Badge colorScheme={tone} size="sm" className="tabular-nums">
+                {evaluated ? `${cat.score}/${cat.maxScore}` : "N/A"}
+              </Badge>
+              <Icon
+                path={mdiChevronDown}
+                className={cn("size-4 shrink-0 text-subtle-text transition-transform", isOpen && "rotate-180")}
+              />
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <p className="border-t border-border-color bg-subtle-bg px-3 py-2 text-2xs text-subtle-text">
+                {CATEGORY_HELP[cat.category]}
+              </p>
+              <ul className="divide-y divide-border-color border-t border-border-color">
+                {findings.map((f) => (
+                  <li key={f.id} className="px-3 py-3">
+                    <FindingItem finding={f} density="compact" />
+                  </li>
+                ))}
+              </ul>
+            </CollapsibleContent>
+          </Collapsible>
+        );
+      })}
+    </div>
+  );
+}
+
+function PanelSkeleton() {
+  return (
+    <div className="flex flex-col gap-4" aria-busy="true" aria-label="Analyzing page">
+      <div className="flex items-center gap-4">
+        <Skeleton className="size-[72px] rounded-full" />
+        <div className="flex flex-1 flex-col gap-2">
+          <Skeleton className="h-4 w-32" />
+          <Skeleton className="h-3 w-24" />
+        </div>
+      </div>
+      {Array.from({ length: 7 }).map((_, i) => (
+        <Skeleton key={i} className="h-3 w-full" />
+      ))}
     </div>
   );
 }

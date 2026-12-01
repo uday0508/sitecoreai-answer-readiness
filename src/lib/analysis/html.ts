@@ -85,9 +85,6 @@ const ATTRIBUTION_PATTERN =
 const ARTICLE_TYPES =
   /^(Article|BlogPosting|NewsArticle|WebPage|TechArticle|Report)$/i;
 
-// Class tokens that commonly wrap FAQ items in the wild.
-const FAQ_CLASS_PATTERN = /class=["'][^"']*\b(?:faq|question|accordion|qa-)[^"']*["']/i;
-
 function decode(value: string) {
   return value
     .replace(/&amp;/g, "&")
@@ -142,10 +139,6 @@ function detectFaqSchema(jsonLd: unknown[]): boolean {
 }
 
 // ─── Visible FAQ questions (HTML) ─────────────────────────
-function normalizeQuestion(raw: string): string {
-  return raw.replace(/\s+/g, " ").trim();
-}
-
 function collectVisibleFaqQuestions(html: string): string[] {
   const found = new Set<string>();
 

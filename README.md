@@ -76,41 +76,47 @@ The engine is a deterministic rule pipeline. No LLM, classifier, or trained mode
 
 ## Tech stack
 
-- **Next.js 14+ (App Router)** — Server Components for metadata, Client Components for interactive UI
-- **TypeScript** — full type coverage across the analysis engine
-- **Tailwind CSS** — used for layout and typography
-- **Montserrat + Orbitron** — brand typography loaded via Google Fonts CDN
-- **Sitecore Marketplace SDK** — `@sitecore-marketplace-sdk/client` and `@sitecore-marketplace-sdk/xmc`
+- **Next.js 16 (App Router, Turbopack)** + **React 19.3** + **TypeScript 6**
+- **Sitecore Marketplace SDK** — `@sitecore-marketplace-sdk/client` 0.5 and `@sitecore-marketplace-sdk/xmc` 0.6 (Agent API + Sites API)
+- **Sitecore Blok design system** — theme tokens and components vendored from the [Blok registry](https://blok.sitecore.com) (shadcn/ui + Radix), used for both extension surfaces
+- **Tailwind CSS 4**
+- **Marketing site** — separate route group with its own stylesheet (Montserrat + Orbitron)
 
-No external services. No database. No telemetry.
+No external services. No database. No telemetry. In the extensions, page HTML is analyzed **in the browser** — it never leaves the user's session.
 
 ---
 
 ## Project structure
 
     sitecoreai-answer-readiness/
-    ├── app/                                # Next.js App Router
-    │   ├── api/
-    │   │   ├── analyze/route.ts            # POST — HTML in, AnalysisResult out
-    │   │   └── crawler-check/route.ts      # POST — siteUrl in, robots.txt state out
-    │   ├── fullscreen/                     # Fullscreen Extension entry point
-    │   ├── pages-contextpanel/             # Pages Context Panel entry point
-    │   ├── globals.css
-    │   ├── layout.tsx
-    │   ├── page.tsx                        # Marketing homepage
-    │   └── SelfAnalysis.tsx                # Live self-analysis demo
+    ├── app/
+    │   ├── (marketing)/                    # Marketing site — own root layout + stylesheet
+    │   │   ├── layout.tsx, page.tsx, SelfAnalysis.tsx, marketing.css
+    │   ├── (extensions)/                   # Marketplace extension routes — Blok theme
+    │   │   ├── layout.tsx                  # Root layout + TooltipProvider
+    │   │   ├── extensions.css              # Tailwind + Blok tokens
+    │   │   ├── blok/                       # Vendored Blok theme CSS (colors, type, radius, shadows)
+    │   │   ├── fullscreen/page.tsx         # Full-screen extension
+    │   │   └── pages-contextpanel/page.tsx # Pages context panel extension
+    │   └── api/
+    │       ├── analyze/route.ts            # POST — HTML in, AnalysisResult out
+    │       ├── crawler-check/route.ts      # POST — robots.txt / llms.txt check (SSRF-guarded)
+    │       └── self-analyze/route.ts       # GET — scores the marketing site itself
     ├── src/
     │   ├── components/
-    │   ├── lib/analysis/
+    │   │   ├── ui/                         # Blok components (button, badge, tabs, dialog, …)
+    │   │   ├── readiness/                  # Shared app components (score ring, findings, export, help)
+    │   │   ├── site/                       # Full-screen view (tree, report)
+    │   │   └── AnswerReadinessPanel.tsx    # Context panel
+    │   ├── lib/
+    │   │   ├── analysis/                   # Deterministic engine; analyzeHtml() entry point
+    │   │   ├── sitecore.ts                 # Typed SDK helpers (context ID, page HTML, error unwrap)
+    │   │   └── robots.ts                   # RFC 9309 robots.txt group parser
     │   ├── types/
-    │   └── utils/
-    ├── public/
-    ├── .env.example
-    ├── next.config.ts
-    ├── package.json
-    ├── postcss.config.mjs
-    ├── README.md
-    └── tsconfig.json
+    │   └── utils/hooks/useMarketplaceClient.ts
+    ├── components.json                     # shadcn config with the @blok registry
+    ├── eslint.config.mjs
+    └── next.config.ts                      # frame-ancestors CSP, HSTS, security headers
 
 ### Extension entry points
 
@@ -121,7 +127,15 @@ The app exposes two SitecoreAI extension points, each mapped to a route:
 | Pages Context Panel | `app/pages-contextpanel/page.tsx` | Sidebar panel — analyzes the current page in Page Builder |
 | Fullscreen Extension | `app/fullscreen/page.tsx` | Site-wide view — page tree, average score, priority queue |
 
-Both routes render the same underlying analysis engine from `src/lib/analysis/`. The only differences are the UI shells.
+Both routes run the same engine (`analyzeHtml()` in `src/lib/analysis/`) and share the components in `src/components/readiness/`.
+
+### Blok design system
+
+The extension UIs follow [Blok](https://blok.sitecore.com), Sitecore's product design system, so the app looks native inside SitecoreAI. Components in `src/components/ui/` were copied from the [Sitecore/blok](https://github.com/Sitecore/blok) registry; to add more:
+
+    npx shadcn@latest add @blok/<component>
+
+`components.json` points the CLI at `src/components/ui` and `app/(extensions)/extensions.css`.
 
 ---
 
@@ -129,9 +143,10 @@ Both routes render the same underlying analysis engine from `src/lib/analysis/`.
 
 ### Prerequisites
 
-- Node.js 24+
+- Node.js 20.9+ (Node 24 LTS recommended)
 - A SitecoreAI environment with the Marketplace App registered
-- SitecoreAI APIs access enabled in App Studio
+- **SitecoreAI APIs** access enabled in App Studio (the app calls the Agent API and Sites API)
+- Permissions: **Copy to clipboard** (Export → Copy) and **Download files** (Export → Download .md)
 - Both extension points configured:
   - **Pages Context Panel**
   - **Fullscreen Extension**
@@ -152,7 +167,13 @@ Open one of the three routes:
 - **Pages Context Panel:** http://localhost:3000/pages-contextpanel
 - **Fullscreen Extension:** http://localhost:3000/fullscreen
 
-The two extension routes render standalone in a browser — the Sitecore SDK initializes against `window.parent`, so they show the "waiting for Page Builder" state until opened from inside Sitecore. The marketing homepage's self-analysis section works fully standalone.
+Opened directly in a browser, the two extension routes show an "Open this app inside SitecoreAI" state (the SDK only handshakes with Sitecore-hosted parents). The marketing homepage's self-analysis section works fully standalone.
+
+### Quality checks
+
+    npm run lint
+    npm run typecheck
+    npm run build
 
 ### Build
 
@@ -174,7 +195,7 @@ The app runs in two contexts:
 
 ### POST /api/analyze
 
-Analyze a page's HTML and return an `AnalysisResult`.
+Analyze a page's HTML and return an `AnalysisResult`. (The extensions call the same engine in the browser; this endpoint is for external integrations.)
 
 Body:
 
@@ -233,7 +254,7 @@ Response:
       "llmsTxtPresent": true
     }
 
-Rejects localhost, `.local`, and private IP ranges.
+Resolves the hostname first and rejects loopback, private, link-local (including cloud metadata), CGNAT, and multicast addresses for IPv4 and IPv6. Redirects are not followed, responses are capped at 512 KB, and robots.txt is parsed per RFC 9309 groups (a `Disallow: /` must apply to `Google-Extended`, or to `*` when it has no group of its own).
 
 ---
 

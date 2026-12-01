@@ -1,0 +1,27 @@
+/*
+ * Sitecore Blok design system — theme for the Marketplace extension routes.
+ * Token files are vendored from https://github.com/Sitecore/blok (src/app/*.css).
+ * The marketing site (app/(marketing)) keeps its own stylesheet.
+ */
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@import "./blok/colors.css";
+@import "./blok/typography.css";
+@import "./blok/borderRadius.css";
+@import "./blok/shadows.css";
+@import "./blok/breakpoints.css";
+@import "./blok/tokens.css";
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+  }
+  body {
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+      "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}

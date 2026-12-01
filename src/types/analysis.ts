@@ -98,25 +98,6 @@ export interface AnalysisResult {
   };
 }
 
-export interface DiffEntry {
-  findingId: string;
-  category: AnalysisCategory;
-  severity: FindingSeverity;
-  title: string;
-  change: "resolved" | "new" | "unchanged" | "improved" | "worsened";
-  previousSeverity?: FindingSeverity;
-}
-
-export interface AnalysisDiff {
-  previousScore: number | null;
-  currentScore: number | null;
-  scoreDelta: number | null;
-  entries: DiffEntry[];
-  resolvedCount: number;
-  newCount: number;
-  unchangedCount: number;
-}
-
 export interface PageInfo {
   id?: string;
   itemId?: string;
